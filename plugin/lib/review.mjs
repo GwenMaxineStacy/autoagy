@@ -64,7 +64,7 @@ export function beforeReview(event, home) {
   if (name === 'run_command' && (typeof args.CommandLine !== 'string' || !args.CommandLine.trim())) {
     return deny('Missing command.');
   }
-  return classify(event);
+  return classify(event, home);
 }
 
 // Detect obvious target changes during review. Never open or read file content.

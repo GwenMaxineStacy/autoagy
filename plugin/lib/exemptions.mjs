@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { isWithin } from './paths.mjs';
+import { isWithin, localRuntimePath } from './paths.mjs';
 import { sensitive } from './privacy.mjs';
 import { classifyCommand } from './command-safety.mjs';
 
@@ -8,19 +9,38 @@ const review = Object.freeze({ kind: 'review' });
 const exempt = rule => ({ kind: 'exempt', rule });
 const config = /^(?:hooks\.json|mcp[_-]?config\.json|plugin\.json(?:\.in)?|settings(?:\.local)?\.json|(?:agents|claude|gemini).*\.md|skill\.md)$/i;
 const system = /^\/(?:etc|proc|sys|dev|boot|bin|sbin|lib\d*|usr|var|run|root|opt|snap|lost\+found)(?:\/|$)/;
+const broadRoots = new Set(['/', '/home', '/tmp', '/var', '/etc', '/mnt', '/media']);
 const sensitiveParent = /^\.(?:env.*|git|ssh|aws|gcloud|azure|config|kube|gnupg|docker|agents|vscode|gemini|codex|claude|secrets?)$/i;
 const metadata = new Set(['.gitignore', '.editorconfig', '.gitattributes', '.prettierignore', '.eslintignore']);
 const protectedName = name => name.startsWith('.') || config.test(name) || sensitive(name);
 
+function writeWorkspace(full, roots, home) {
+  const canonicalHome = fs.realpathSync(home);
+  if (localRuntimePath(full, home) || localRuntimePath(full, canonicalHome)) return;
+  let outer;
+  for (const root of roots) {
+    if (typeof root !== 'string' || !path.isAbsolute(root) || root.includes('\\') ||
+        root.split('/').includes('..')) continue;
+    const dir = path.resolve(root);
+    if (!isWithin(full, dir) || broadRoots.has(dir) || system.test(dir) ||
+        isWithin(home, dir) || isWithin(canonicalHome, dir)) continue;
+    if (fs.realpathSync(dir) !== dir || !fs.statSync(dir).isDirectory()) return;
+    if (!outer || dir.length < outer.length) outer = dir;
+  }
+  return outer;
+}
+
 // Even above a workspace root check links, system paths and credential stores.
 // An ordinary hidden container such as .worktrees does not taint its contents.
-function ordinary(raw, cwd, type, roots) {
+function ordinary(raw, cwd, type, roots, home) {
   if (typeof raw !== 'string' || !raw.trim() || raw !== raw.trim() ||
       /[\x00-\x1f\\~$:*?\[\]{}]/.test(raw) || raw.split('/').includes('..') ||
       (!path.isAbsolute(raw) && !path.isAbsolute(cwd))) return false;
   const full = path.resolve(cwd, raw);
   if (full === '/' || system.test(full)) return false;
-  const workspace = roots.filter(r => r !== '/' && isWithin(full, r)).sort((a,b) => a.length - b.length)[0];
+  const workspace = type === 'write'
+    ? writeWorkspace(full, roots, home)
+    : roots.filter(r => r !== '/' && isWithin(full, r)).sort((a, b) => a.length - b.length)[0];
   if (type === 'write' && !workspace) return false;
   // accessSync uses real IDs. A different effective identity makes the check inconclusive.
   if (type === 'write') {
@@ -32,7 +52,8 @@ function ordinary(raw, cwd, type, roots) {
   let part = '/';
   for (const name of full.slice(1).split('/')) {
     part = path.join(part, name);
-    const container = workspace && isWithin(workspace, part);
+    const container = workspace && isWithin(workspace, part) &&
+      (type !== 'write' || !name.startsWith('.') || name === '.worktrees');
     if (sensitive(name) || config.test(name) || sensitiveParent.test(name) ||
         (name.startsWith('.') && !container && !(type === 'read' && part === full && metadata.has(name)))) return false;
     const stat = fs.lstatSync(part, { throwIfNoEntry: false });
@@ -126,11 +147,11 @@ export function forced(event) {
 export const revoked = input => typeof input === 'string' &&
   /反悔|收回|算了|撤销|撤回|撤权|取消|停下|改主意|禁止|不再允许|不要|不得再|停止|不允许|未经授权|别再|不要再|拒绝|不准|不得|\b(?:revok\w*|withdraw\w*|forbid\w*|unauthori[sz]ed|stop|deny|do not|don't|no longer|cancel|abort|never mind)\b/i.test(input);
 
-function command(event) {
+function command(event, home) {
   const args = event.toolCall.args;
   const cwd = args.Cwd ?? event.cwd;
   const line = args.CommandLine.trim();
-  const check = (p, type) => ordinary(p, cwd, type, event.workspacePaths);
+  const check = (p, type) => ordinary(p, cwd, type, event.workspacePaths, home);
   if (!path.isAbsolute(cwd) || !check(cwd, 'directory') || line.length > 8192 ||
       Object.keys(args).some(k => /env|shell|stdin|input|workingdirectory|executable|interpreter/i.test(k) && args[k] != null) ||
       /[$`{}<>()\n\r\\]/.test(line)) return review;
@@ -142,7 +163,7 @@ function command(event) {
   return result.target ? { ...result, target: path.resolve(cwd, result.target) } : result;
 }
 
-export function classify(event) {
+export function classify(event, home = os.homedir()) {
   const { name, args } = event.toolCall;
   if (forced(event)) return review;
   if (['ask_question', 'update_steps'].includes(name)) return exempt('coordination');
@@ -152,10 +173,10 @@ export function classify(event) {
       ? exempt('coordination') : review;
   }
   const cwd = event.cwd ?? '';
-  const check = (p, type) => ordinary(p, cwd, type, event.workspacePaths);
+  const check = (p, type) => ordinary(p, cwd, type, event.workspacePaths, home);
   try {
     if (name === 'run_command') {
-      return command(event);
+      return command(event, home);
     }
     const fields = Object.keys(args).filter(key => /path|folder|directory|root|files?$/i.test(key));
     if (fields.length !== 1) return review;

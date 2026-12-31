@@ -2,7 +2,7 @@
 import path from 'node:path';
 const CASE_INSENSITIVE = process.platform === 'win32' || process.platform === 'darwin';
 function comparable(p) {
-  const normalized = path.normalize(p).replace(/[\\/]+$/, '') || path.sep;
+  const normalized = path.normalize(p).replace(path.sep === '/' ? /\/+$/ : /[\\/]+$/, '') || path.sep;
   return CASE_INSENSITIVE ? normalized.toLowerCase() : normalized;
 }
 
@@ -14,4 +14,9 @@ export function isWithin(child, parent) {
   if (c === p) return true;
   const rel = path.relative(p, c);
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+// The launchers and their installation trees must never be ordinary workspace writes.
+export function localRuntimePath(file, home) {
+  return ['bin', 'share', 'lib', 'opt'].some(dir => isWithin(file, path.join(home, '.local', dir)));
 }

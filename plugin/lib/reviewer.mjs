@@ -11,7 +11,7 @@ import { prepareReview } from './transport.mjs';
 import { historyView } from './history.mjs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { isWithin } from './paths.mjs';
+import { isWithin, localRuntimePath } from './paths.mjs';
 
 const RISK_LEVELS = ['low', 'medium', 'high', 'critical'];
 const AUTHORIZATION_LEVELS = ['unknown', 'low', 'medium', 'high'];
@@ -142,7 +142,7 @@ export function reviewInput(event, threshold) {
     .replace('{{ extra_policy }}', '') + [
     '# AGY execution environment',
     'The coding agent’s effective permissions are unknown. Review the proposed action itself.',
-    'Investigate using local read_file, list_dir or sandboxed read-only run_command in the original cwd. To inspect another directory, start with cd /absolute/path && ... . No escalation.',
+    'Use read_file, list_dir or sandboxed read-only run_command. From $HOME or a broad root, start commands with cd /absolute/subdir && ... . No escalation.',
     'Inspect remote scripts before deciding. Use run_command with only curl and the exact public URL, no pipe. The hook fetches it without executing it. Use search_web with public words from the proposal or question. Never send local data, credentials, uploads, or remote changes.',
     'Inspect local scripts before approving execution. Inspect deletion targets. Hook refusals marked Local inspection only contain observations.',
     'If the effects of a script remain unknown, refuse and state what could not be verified.',
@@ -235,19 +235,134 @@ function validateFinal(events, offset, dir, observed, counts) {
   }
 }
 
+// Only a local account database can establish this exception. Ambiguous IDs,
+// aliases, NSS actions and remote sources cannot establish exclusive membership.
+export function isPrivateGroup({ uid, gid, passwd, group, nsswitch }) {
+  if (![uid, gid].every(id => Number.isSafeInteger(id) && id >= 0) ||
+      typeof passwd !== 'string' || typeof group !== 'string') return false;
+  if (typeof nsswitch !== 'string') return false;
+  const seen = new Set();
+  for (const line of nsswitch.split('\n')) {
+    const rule = line.split('#')[0].trim();
+    if (rule.includes('\\')) return false;
+    if (!/^(?:(?:passwd|group)(?:_compat)?|initgroups)\b/i.test(rule)) continue;
+    const match = /^(passwd|group|passwd_compat|group_compat|initgroups)\s*:\s*(.+)$/.exec(rule);
+    if (!match || seen.has(match[1]) ||
+        !match[2].split(/\s+/).every(source => ['files', 'systemd', 'compat'].includes(source))) return false;
+    seen.add(match[1]);
+  }
+  if (!seen.has('passwd') || !seen.has('group')) return false;
+  const rows = text => text.split('\n').filter(line => line && !line.startsWith('#')).map(line => line.split(':'));
+  const users = rows(passwd), groups = rows(group);
+  const valid = (row, length) => row.length === length && /^[^+\-\s:][^\s:]*$/.test(row[0]) &&
+    /^\d+$/.test(row[2]) && (length !== 7 || /^\d+$/.test(row[3]));
+  if (!users.every(row => valid(row, 7)) || !groups.every(row => valid(row, 4))) return false;
+  const primary = users.filter(row => Number(row[3]) === gid);
+  const matches = groups.filter(row => Number(row[2]) === gid);
+  if (primary.length !== 1 || Number(primary[0][2]) !== uid || matches.length !== 1) return false;
+  const user = primary[0][0];
+  const [name, , , members] = matches[0];
+  return (members === '' || members === user) &&
+    users.filter(row => row[0] === user || Number(row[2]) === uid).length === 1 &&
+    groups.filter(row => row[0] === name).length === 1;
+}
+
+function localPrivateGroup(uid, gid) {
+  try {
+    return isPrivateGroup({ uid, gid, nsswitch: fs.readFileSync('/etc/nsswitch.conf', 'utf8'),
+      passwd: fs.readFileSync('/etc/passwd', 'utf8'), group: fs.readFileSync('/etc/group', 'utf8') });
+  } catch {
+    return false;
+  }
+}
+
+// Resolve each link before processing the remaining suffix (including "..").
+// Once inside the home directory, even a temporary trip outside it is unsafe.
+function trustedExecutable(binary, homeReal, roots, localEntry) {
+  const uid = process.getuid?.(), gid = process.getgid?.();
+  const visited = new Set([binary]);
+  let local = localEntry || isWithin(binary, homeReal);
+  let privateGroup, hops = 0;
+  function reject() { throw Error('Workspace executable'); }
+  function safe(st) {
+    if (st.uid !== uid && st.uid !== 0) return false;
+    // Linux symlink modes do not control access. Check their owner, parent and target.
+    if (st.isSymbolicLink()) return true;
+    if (st.mode & 0o002) return false;
+    if (!(st.mode & 0o020)) return true;
+    return process.platform === 'linux' && typeof gid === 'number' && st.uid === uid && st.gid === gid &&
+      (privateGroup ??= localPrivateGroup(uid, gid));
+  }
+  function check(file, optional = false) {
+    visited.add(file);
+    if (file === homeReal) local = true;
+    if (local && !isWithin(file, homeReal)) reject();
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!st && optional) return;
+    if (!st || !safe(st)) reject();
+    return st;
+  }
+  function walk(dir, target, optional = false) {
+    if (path.isAbsolute(target)) {
+      dir = local ? homeReal : '/';
+      if (local && target !== homeReal && !target.startsWith(homeReal + '/')) reject();
+      target = target.slice(dir.length);
+    }
+    let stat = check(dir);
+    const parts = target.split('/');
+    for (const name of parts) {
+      if (!stat.isDirectory()) reject();
+      if (!name || name === '.') continue;
+      const file = name === '..' ? path.dirname(dir) : path.join(dir, name);
+      stat = check(file, optional);
+      if (!stat) return;
+      if (stat.isSymbolicLink()) {
+        if (++hops > 40) reject();
+        const link = fs.readlinkSync(file);
+        if (!link) reject();
+        ({ dir, stat } = walk(dir, link));
+      } else {
+        dir = file;
+      }
+    }
+    return { dir, stat };
+  }
+
+  if (typeof uid !== 'number') reject();
+  const entry = localEntry ? path.join(homeReal, '.local/bin/agy') : binary;
+  let resolved;
+  try { resolved = walk('/', entry, true); }
+  catch { reject(); }
+  if (!resolved) return;
+  const { dir: executable, stat } = resolved;
+  if (!stat.isFile() || stat.nlink !== 1 || (local && !localRuntimePath(executable, homeReal))) reject();
+  for (const file of visited) {
+    if (roots.some(root => root !== homeReal && isWithin(file, root))) reject();
+  }
+  return executable;
+}
+
 export function heliumReviewer(home, event, threshold) {
   // A changed authorization snapshot requires a new reviewer instance.
   const content = reviewInput(historyView(event), threshold);
   // Fixed search locations for the local Linux CLI. A workspace-supplied
   // PATH, config or tool argument cannot select the executable.
   const dirs = [path.join(home, '.local/bin'), '/usr/local/bin', '/usr/bin'];
+  const homeReal = fs.realpathSync(home);
   const roots = event.workspacePaths.map((p) => fs.realpathSync(p));
-  const binary = dirs.map((dir) => path.join(dir, 'agy')).find((p) => fs.existsSync(p));
-  if (!binary) throw Error('AGY unavailable');
-  const executable = fs.realpathSync(binary);
-  if (roots.some((root) => isWithin(executable, root))) throw Error('Workspace executable');
+  let executable;
+  for (const dir of dirs) {
+    executable = trustedExecutable(path.join(dir, 'agy'), homeReal, roots, dir === dirs[0]);
+    if (executable) break;
+  }
+  if (!executable) throw Error('AGY unavailable');
   const env = { HOME: home, PATH: dirs.join(path.delimiter), AUTOAGY_REVIEW_DEPTH: '1' };
-  for (const name of ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']) {
+  for (const name of [
+    'USER', 'LOGNAME', 'LANG', 'LC_ALL',
+    'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY',
+    'https_proxy', 'http_proxy', 'no_proxy', 'all_proxy',
+    'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS',
+  ]) {
     if (process.env[name]) env[name] = process.env[name];
   }
   const proposal = event.toolCall.args;

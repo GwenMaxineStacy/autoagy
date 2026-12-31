@@ -321,3 +321,83 @@ test('nonempty ripgrep configuration also forces review of pipes and explicit fi
     assert.equal(run(line), 'review', line);
   assert.equal(run('grep alpha notes'), 'exempt');
 });
+
+test('home and broad roots never exempt writes while preserving read exemptions and narrow project roots', t => {
+  const { scope, cwd, home } = fixture(t);
+  const put = (rel, content = 'sample') => {
+    const file = path.join(home, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+    return file;
+  };
+  for (const rel of ['notes', 'bin/tool', 'projects/other/app.js', 'Documents/doc.txt',
+    '.bashrc', '.ssh/config', '.gemini/settings.json', '.config/app', '.local/bin/agy']) {
+    put(rel);
+  }
+  const homeCtx = { cwd: home, workspacePaths: [home] };
+  for (const rel of ['notes', 'bin/tool', 'bin/new-tool', 'projects/other/app.js', 'Documents/doc.txt',
+    '.bashrc', '.ssh/config', '.gemini/settings.json', '.config/app', '.local/bin/agy']) {
+    assert.equal(scope('write_file', { Path: rel, Content: 'updated' }, homeCtx), 'review', 'write ' + rel);
+    assert.equal(scope('edit_file', { Path: rel, Target: 'sample', Replacement: 'updated' }, homeCtx), 'review', 'edit ' + rel);
+  }
+  assert.equal(scope('read_file', { Path: 'notes' }, homeCtx), 'exempt');
+  assert.equal(scope('list_dir', { DirectoryPath: home }, homeCtx), 'exempt');
+  assert.equal(scope('run_command', { CommandLine: 'pwd' }, homeCtx), 'exempt');
+  for (const rel of ['.bashrc', '.ssh/config', '.gemini/settings.json', '.config/app', '.local/bin/agy']) {
+    assert.equal(scope('read_file', { Path: rel }, homeCtx), 'review', 'read ' + rel);
+  }
+  assert.equal(scope('grep_search', { SearchPath: home, Query: 'sample' }, homeCtx), 'review');
+  assert.equal(scope('write_file', { Path: path.join(home, 'notes'), Content: 'updated' },
+    { cwd: '/tmp', workspacePaths: ['/tmp'] }), 'review');
+
+  const multiCtx = { cwd: home, workspacePaths: [home, cwd] };
+  assert.equal(scope('write_file', { Path: path.join(cwd, 'new.js'), Content: 'ok' }, multiCtx), 'exempt');
+  assert.equal(scope('edit_file', { Path: path.join(cwd, 'notes'), Target: 'alpha', Replacement: 'beta' }, multiCtx), 'exempt');
+  assert.equal(scope('write_file', { Path: path.join(home, 'bin/tool'), Content: 'bad' }, multiCtx), 'review');
+  assert.equal(scope('write_file', { Path: path.join(home, 'projects/other/app.js'), Content: 'bad' }, multiCtx), 'review');
+});
+
+test('overlapping workspaces cannot exempt runtime or hidden writes', t => {
+  const { home, cwd, scope } = fixture(t);
+  const write = (Path, workspacePaths) => scope('write_file', { Path, Content: 'x' }, { workspacePaths });
+  for (const rel of ['bin/agy', 'bin/node', 'share/agy/agy', 'lib/agy', 'opt/agy']) {
+    const file = path.join(home, '.local', rel);
+    const root = path.join(home, '.local', rel.split('/')[0]);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'fixture');
+    for (const roots of [[home, root], [root], [path.dirname(file), home]]) {
+      assert.equal(write(file, roots), 'review', rel);
+    }
+  }
+  const hidden = path.join(cwd, '.cache');
+  fs.mkdirSync(hidden);
+  for (const roots of [[cwd, hidden], [hidden, cwd], [home, hidden], [hidden]]) {
+    assert.equal(write(path.join(hidden, 'a'), roots), 'review');
+  }
+  const cache = path.join(home, '.cache');
+  fs.mkdirSync(cache);
+  assert.equal(write(path.join(cache, 'a'), [home, cache]), 'review');
+  const homeTree = path.join(home, '.worktrees', 'task');
+  fs.mkdirSync(homeTree, { recursive: true });
+  assert.equal(write(path.join(homeTree, 'a'), [home, homeTree]), 'exempt');
+  for (const root of ['/var', '/home', '/']) {
+    assert.equal(write(path.join(root, 'autoagy-not-created-' + process.pid), [root]), 'review');
+  }
+  const tree = path.join(cwd, '.worktrees', 'task');
+  fs.mkdirSync(tree, { recursive: true });
+  assert.equal(write(path.join(tree, 'new'), [tree]), 'exempt');
+  assert.equal(write(path.join(cwd, 'new', 'file'), [home, cwd]), 'exempt');
+});
+
+test('POSIX backslash cannot alias /tmp and nonexistent roots grant no writes', async t => {
+  const { cwd } = fixture(t);
+  const write = (root, Path) => beforeReview({ hookEventName: 'PreToolUse', conversationId: 'test',
+    workspacePaths: [root], cwd, toolCall: { name: 'write_file', id: '1', args: { Path, Content: 'x' } },
+  }, '/home').kind;
+  const file = '/tmp/autoagy-not-created-' + process.pid;
+  for (const root of ['/tmp', '/tmp/', '/tmp\\']) assert.equal(write(root, file), 'review', root);
+  const missing = path.join(cwd, 'missing');
+  assert.equal(write(missing, path.join(missing, 'file')), 'review');
+  const { isWithin } = await import('../plugin/lib/paths.mjs');
+  assert.equal(isWithin(file, '/tmp\\'), false);
+});

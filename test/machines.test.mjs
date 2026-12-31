@@ -164,3 +164,77 @@ test('missing children behind an indirect parent never receive local metadata', 
   assert.match(inspect(event, home, env).reason, /withheld/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, '2'))).kind, 'withheld');
 });
+
+test('sandboxed inspection rejects $HOME with actionable guidance while subdir cd and direct reads still work', t => {
+  const { home, root, event, env, dir } = fixture(t);
+  const plain = path.join(home, 'plain.txt');
+  fs.writeFileSync(plain, 'HOME_FILE');
+  const homeEnv = { ...env, AUTOAGY_INSPECTION_CWD: home };
+
+  const blocked = inspect({ ...event, stepIdx: 2, toolCall: { id: 'cmd1', name: 'run_command', args: { CommandLine: 'pwd' } } }, home, homeEnv);
+  assert.equal(blocked.kind, 'report');
+  assert.match(blocked.reason, /withheld/i);
+  assert.match(blocked.reason, /read_file.*list_dir.*cd /);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, '2'))).kind, 'withheld');
+
+  const sub = inspect({ ...event, stepIdx: 3, toolCall: { id: 'cmd2', name: 'run_command', args: { CommandLine: 'cd "' + root + '" && pwd' } } }, home, homeEnv);
+  assert.equal(sub.kind, 'report');
+  assert.ok(sub.reason.includes(root));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, '3'))).kind, 'command');
+
+  const read = inspect({ ...event, stepIdx: 4, toolCall: { id: 'r1', name: 'read_file', args: { Path: plain } } }, home, homeEnv);
+  assert.equal(read.kind, 'report');
+  assert.match(read.reason, /HOME_FILE/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, '4'))).kind, 'file');
+});
+
+test('broad roots give safe guidance and complete inspection receipts', t => {
+  const { home, env, event, reads, observed, root } = fixture(t);
+  let index = 1;
+  function observe(name, args) {
+    const stepIdx = index++;
+    const reply = inspect({ ...event, stepIdx, toolCall: { id: 'call-' + stepIdx, name, args } }, home, env);
+    assert.equal(reply.kind, 'report');
+    const tool_info = { name, parameters: args };
+    reads.track({ step_index: stepIdx, tool_name: name, state: 'ACTIVE', tool_info });
+    reads.track({ step_index: stepIdx, tool_name: name, state: 'ERROR',
+      tool_info: { ...tool_info, error: { message: 'tool call denied by pre-tool hook: ' + reply.reason } } });
+    return reply.reason;
+  }
+  for (const Cwd of ['/tmp/', '/root', home + '/']) {
+    const reason = observe('run_command', { Cwd, CommandLine: 'pwd' });
+    assert.match(reason, /read_file.*list_dir.*cd \/absolute\/subdir/);
+    assert.equal(reason.includes(Cwd), false);
+    assert.equal(observed.at(-1).kind, 'withheld');
+  }
+  assert.equal(verifyInspection(event, observed), 'missing');
+  const subdir = path.join(root, 'sub dir');
+  fs.mkdirSync(subdir);
+  const command = "cd '" + subdir + "' && pwd";
+  assert.ok(observe('run_command', { CommandLine: command }).includes(subdir));
+  assert.equal(observed.at(-1).kind, 'command');
+  assert.match(observe('list_dir', { DirectoryPath: root }), /job\.sh/);
+  assert.match(observe('read_file', { Path: path.join(root, 'job.sh') }), /LOCAL/);
+  reads.beforeResponse(index);
+  reads.complete();
+  assert.equal(unchanged(observed), true);
+});
+
+test('root home gives guidance before private-path filtering without touching /root', t => {
+  const cwd = '/root/.gemini/autoagy/guardian';
+  const dir = cwd + '/attempt-abcdef';
+  let receipt;
+  t.mock.method(fs, 'realpathSync', file => { assert.equal(file, dir); return dir; });
+  t.mock.method(fs, 'writeFileSync', (file, data) => {
+    assert.equal(file, dir + '/1');
+    receipt = JSON.parse(data);
+  });
+  const event = { cwd, workspacePaths: [cwd], conversationId: 'review', stepIdx: 1,
+    toolCall: { id: 'root', name: 'run_command', args: { CommandLine: 'pwd' } } };
+  const result = inspect(event, '/root', {
+    AUTOAGY_REVIEW_DEPTH: '1', AUTOAGY_RECEIPTS: dir, AUTOAGY_INSPECTION_CWD: '/root',
+  });
+  assert.equal(receipt.kind, 'withheld');
+  assert.match(result.reason, /read_file.*list_dir.*cd \/absolute\/subdir/);
+  assert.doesNotMatch(result.reason, /\/root/);
+});
