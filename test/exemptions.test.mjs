@@ -6,7 +6,7 @@ import os from 'node:os';
 import { beforeReview } from '../plugin/lib/review.mjs';
 
 function fixture(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autoagy-exemption-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-exemption-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, 'work');
   fs.mkdirSync(cwd);
@@ -45,7 +45,8 @@ test('explicit paths, workspace containment, sensitive names and aliases', t => 
   assert.equal(scope('grep_search', { SearchPath: cwd }), 'review');
   for (const Path of ['alias/out', 'hard', '../out', 'a/../b', '.env.production', '.ssh/id_rsa', '.aws/credentials',
     'hooks.json', 'mcp_config.json', 'plugin.json', '.git/config', '.vscode/tasks.json', '.agents/foo', '.gemini/config',
-    'key.pem', 'id_ed25519', 'service-account.json', '/etc/profile', '/proc/self/environ']) {
+    'key.pem', 'id_ed25519', 'service-account.json', 'login.keychain-db', 'Library/Keychains/login.keychain-db',
+    'Library/Cookies/Cookies.binarycookies', '/etc/profile', '/private/etc/master.passwd', '/proc/self/environ']) {
     assert.equal(write(Path), 'review', Path);
     assert.equal(scope('read_file', { Path }), 'review', Path);
   }

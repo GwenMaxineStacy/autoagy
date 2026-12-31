@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { readAllDecisions } from '../plugin/lib/telemetry.mjs';
 
 test('published shell boundary passes exempt actions with no reviewer installed', t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autoagy-exemption-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-exemption-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const work = path.join(home, 'work');
   fs.mkdirSync(work);
@@ -99,7 +99,7 @@ if (proof) test('real YOLO stream, decision counters, feedback and fixture integ
 });
 
 test('packaged guard: synthetic grep_search on real Git metadata, without a reviewer', t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autoagy-exemption-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-exemption-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const work = path.join(home, 'work');
   execFileSync('git', ['init', '--quiet', work]);

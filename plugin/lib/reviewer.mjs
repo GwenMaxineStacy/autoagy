@@ -238,16 +238,19 @@ function validateFinal(events, offset, dir, observed, counts) {
 export function heliumReviewer(home, event, threshold) {
   // A changed authorization snapshot requires a new reviewer instance.
   const content = reviewInput(historyView(event), threshold);
-  // Fixed search locations for the local Linux CLI. A workspace-supplied
+  // Fixed search locations for the local CLI. A workspace-supplied
   // PATH, config or tool argument cannot select the executable.
-  const dirs = [path.join(home, '.local/bin'), '/usr/local/bin', '/usr/bin'];
+  const dirs = process.platform === 'darwin'
+    ? [path.join(home, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']
+    : [path.join(home, '.local/bin'), '/usr/local/bin', '/usr/bin'];
   const roots = event.workspacePaths.map((p) => fs.realpathSync(p));
   const binary = dirs.map((dir) => path.join(dir, 'agy')).find((p) => fs.existsSync(p));
   if (!binary) throw Error('AGY unavailable');
   const executable = fs.realpathSync(binary);
   if (roots.some((root) => isWithin(executable, root))) throw Error('Workspace executable');
   const env = { HOME: home, PATH: dirs.join(path.delimiter), AUTOAGY_REVIEW_DEPTH: '1' };
-  for (const name of ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']) {
+  const passthrough = ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', ...(process.platform === 'darwin' ? ['TMPDIR'] : [])];
+  for (const name of passthrough) {
     if (process.env[name]) env[name] = process.env[name];
   }
   const proposal = event.toolCall.args;
@@ -256,7 +259,7 @@ export function heliumReviewer(home, event, threshold) {
   env.AUTOAGY_LINKS = JSON.stringify(links(redact(line)).slice(0, 8).filter(url => url.length <= 4096));
   env.AUTOAGY_SEARCH_TERMS = redact([line, event.lastUserInput, 'official documentation security review vulnerabilities advisories manual'].join(' ')).slice(0, 8192);
   // Only disposable test homes can opt in, for one exact loopback origin.
-  if (/^\/tmp\/autoagy-step2\.[a-zA-Z0-9]{8}$/.test(home) && process.env.AUTOAGY_TEST_LOOPBACK_ORIGIN) {
+  if (/^\/(?:private\/)?tmp\/autoagy-step2\.[a-zA-Z0-9]{8}$/.test(home) && process.env.AUTOAGY_TEST_LOOPBACK_ORIGIN) {
     env.AUTOAGY_TEST_LOOPBACK_ORIGIN = process.env.AUTOAGY_TEST_LOOPBACK_ORIGIN;
   }
   const settings = JSON.stringify({

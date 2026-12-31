@@ -4,7 +4,7 @@ Before AGY CLI calls a tool, autoagy uses an independent, read-only reviewer to 
 
 [简体中文](README.md) · **English** · [Review rules and evidence in Chinese](docs/guardian-0.180.md) · [Security and recovery](SECURITY.md)
 
-`0.3.0` · `Linux x86-64` · `Node.js >= 20` · `Tested on AGY CLI 1.6.7` · `Codex 0.180.0 policy parity` · [AGPL-3.0-only](LICENSE)
+`0.3.0` · `Linux x86-64 / macOS` · `Node.js >= 20` · `Tested on AGY CLI 1.6.7` · `Codex 0.180.0 policy parity` · [AGPL-3.0-only](LICENSE)
 
 ## How a tool request gets reviewed
 
@@ -56,14 +56,14 @@ Splitting a request cannot restore history lost before it reached the plugin. Th
 | --- | --- | --- |
 | Linux x86-64 | Supported and tested | Node.js 20 or newer, GNU `timeout` and a signed-in AGY CLI. Read-only command inspection also needs `bubblewrap`, `prlimit`, user namespaces and `seccomp`. |
 | Linux ARM64 | Untested | The [command sandbox](plugin/lib/sandbox.mjs) includes ARM64 `seccomp` rules. We have not verified them on hardware. |
-| macOS on Intel or Apple Silicon | Unsupported | The [hook launcher](plugin/bin/guard.sh) requires `/usr/bin/timeout`. [State locks](plugin/lib/lock.mjs) use Linux `/proc`. The inspection sandbox also requires Linux. |
+| macOS on Apple Silicon or Intel | Supported (Apple Silicon tested) | Node.js 20 or newer and a signed-in AGY CLI. The hook launcher uses `/usr/bin/timeout` (macOS 15+), Homebrew `gtimeout`, or a built-in `/usr/bin/perl` fallback. [State locks](plugin/lib/lock.mjs) query `proc_pidinfo` (via Command Line Tools / Xcode / Homebrew Python 3, falling back to `/bin/ps`). Read-only command inspection uses macOS Seatbelt (`/usr/bin/sandbox-exec`) with a native Mach-O `git` binary. |
 | Native Windows | Unsupported | Requires `/bin/sh`, POSIX paths and permissions, `process.getuid()`, Linux `/proc` and the inspection sandbox. |
 | WSL2 | Potentially compatible, no support guarantee | Untested. User namespaces and sandbox support need verification. |
 | WSL1 | Unsupported | Does not meet the Linux sandbox requirements. |
 
 ## Quick start
 
-Run these commands at the root of a trusted checkout. Check that `node` and `agy` are available. The plugin looks for executables in `~/.local/bin`, `/usr/local/bin` and `/usr/bin`. Reviews can consume model quota. Read the [data and permission boundaries](SECURITY.md) before sending requests.
+Run these commands at the root of a trusted checkout. Check that `node` and `agy` are available. The plugin looks for executables in `~/.local/bin`, `/opt/homebrew/bin` (on macOS), `/usr/local/bin` and `/usr/bin`. Reviews can consume model quota. Read the [data and permission boundaries](SECURITY.md) before sending requests.
 
 ### 1. Validate and install
 
@@ -132,7 +132,7 @@ node scripts/install.mjs --build
 diff -qr plugin dist/autoagy
 ~~~
 
-The `npm test` script in [package.json](package.json) runs `node --test test/*.test.mjs`. To reproduce the CI check for skipped tests, run these commands in Bash. CI uses Node.js 22 and the Linux sandbox dependencies.
+The `npm test` script in [package.json](package.json) runs `node --test test/*.test.mjs`. To reproduce the CI check for skipped tests, run these commands in Bash. CI runs on Node.js 22 across Ubuntu 24.04 (Linux) and macOS 15 (Apple Silicon and Intel).
 
 ~~~sh
 set -o pipefail

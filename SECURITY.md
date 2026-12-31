@@ -16,7 +16,7 @@ The CLI submitted a local MCP call and a sandbox escalation for review. URL read
 
 ## Local investigation
 
-The nested hook returns observations through a tool refusal. Native execution stays blocked. Commands run with a clean environment, read-only mounts and separate namespaces. If the Linux sandbox cannot start, the hook withholds the observation. A command can inspect the directory selected by the reviewer even outside the original workspace. Use trusted workspaces and system binaries.
+The nested hook returns observations through a tool refusal. Native execution stays blocked. Commands run with a clean environment, read-only filesystem access and OS-level isolation (separate namespaces and seccomp on Linux; Seatbelt `sandbox-exec` with socket/network syscall denial on macOS). If the platform sandbox cannot start, the hook withholds the observation. A command can inspect the directory selected by the reviewer even outside the original workspace. Use trusted workspaces and system binaries.
 
 Path checks, credential-pattern detection and structured-field redaction reduce exposure. They cannot recognize every secret, especially arbitrary encodings, compressed Git history or data changed concurrently. Avoid repositories containing real credentials. The cancellation hook stops subsequent model invocations and cannot undo work already running.
 

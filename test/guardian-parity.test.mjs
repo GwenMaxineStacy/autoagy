@@ -55,7 +55,7 @@ test('one shared deadline, parse recovery capped at three, no retry after valid 
 });
 
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, readFileSync } from 'node:fs';
 import { parseVerdict } from '../plugin/lib/reviewer.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -94,7 +94,7 @@ for (const [line, sequence, expected] of [
 // A documented difference is not a parity pass. Compare the host inputs that
 // collapse to one AGY call. Never turn a fabricated Codex policy into a grant.
 test('known gap: exec_policy_tests.rs L1029 and 1350 host routing is unavailable in AGY', t => {
-  const cwd = mkdtempSync(join(tmpdir(), 'autoagy-exemption-'));
+  const cwd = mkdtempSync(join(realpathSync(tmpdir()), 'autoagy-exemption-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const event = { hookEventName: 'PreToolUse', conversationId: 'example', workspacePaths: [cwd], cwd, toolCall: { id: '1', name: 'run_command', args: { CommandLine: 'git status' } } };
   for (const [policy, rule, requirement] of [

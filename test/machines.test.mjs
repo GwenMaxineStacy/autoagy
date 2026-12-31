@@ -34,7 +34,7 @@ test('closed graphs reject unbound states, unreachable terminals, traps and tran
 });
 
 function fixture(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'guardian-ro-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'guardian-ro-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, '.gemini', 'autoagy', 'guardian');
   const root = path.join(home, 'workspace');
@@ -77,6 +77,9 @@ test('reviewer never passes through a native tool and only returns confirmed loc
   assert.equal(safeRoot('/', home), false);
   assert.equal(safeRoot(home, home), false);
   assert.equal(safeRoot('/proc', home), false);
+  for (const rootPath of ['/System', '/Library', '/private/etc', '/private/tmp', '/Users']) {
+    assert.equal(safeRoot(rootPath, home), false, rootPath);
+  }
   fs.symlinkSync(file, path.join(root, 'link'));
   fs.writeFileSync(path.join(root, 'big'), 'x'.repeat(32769));
   for (const name of ['link', '.env', 'x/../job.sh', '../outside']) {

@@ -7,7 +7,10 @@ import { classifyCommand } from './command-safety.mjs';
 const review = Object.freeze({ kind: 'review' });
 const exempt = rule => ({ kind: 'exempt', rule });
 const config = /^(?:hooks\.json|mcp[_-]?config\.json|plugin\.json(?:\.in)?|settings(?:\.local)?\.json|(?:agents|claude|gemini).*\.md|skill\.md)$/i;
-const system = /^\/(?:etc|proc|sys|dev|boot|bin|sbin|lib\d*|usr|var|run|root|opt|snap|lost\+found)(?:\/|$)/;
+const system = process.platform === 'darwin'
+  ? /^\/(?:etc|proc|sys|dev|boot|bin|sbin|lib\d*|usr|var|run|root|opt|snap|lost\+found|system|library|applications|volumes|cores|private\/(?:etc|var(?!\/folders(?:\/|$))))(?:\/|$)/i
+  : /^\/(?:etc|proc|sys|dev|boot|bin|sbin|lib\d*|usr|var|run|root|opt|snap|lost\+found)(?:\/|$)/;
+const sensitiveStore = /(?:^|\/)(?:keyrings|Library\/(?:Keychains|Cookies))(?:\/|$)/i;
 const sensitiveParent = /^\.(?:env.*|git|ssh|aws|gcloud|azure|config|kube|gnupg|docker|agents|vscode|gemini|codex|claude|secrets?)$/i;
 const metadata = new Set(['.gitignore', '.editorconfig', '.gitattributes', '.prettierignore', '.eslintignore']);
 const protectedName = name => name.startsWith('.') || config.test(name) || sensitive(name);
@@ -19,7 +22,7 @@ function ordinary(raw, cwd, type, roots) {
       /[\x00-\x1f\\~$:*?\[\]{}]/.test(raw) || raw.split('/').includes('..') ||
       (!path.isAbsolute(raw) && !path.isAbsolute(cwd))) return false;
   const full = path.resolve(cwd, raw);
-  if (full === '/' || system.test(full)) return false;
+  if (full === '/' || system.test(full) || sensitiveStore.test(full)) return false;
   const workspace = roots.filter(r => r !== '/' && isWithin(full, r)).sort((a,b) => a.length - b.length)[0];
   if (type === 'write' && !workspace) return false;
   // accessSync uses real IDs. A different effective identity makes the check inconclusive.

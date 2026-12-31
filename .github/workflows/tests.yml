@@ -44,3 +44,31 @@ jobs:
           set -o pipefail
           node --test --test-reporter=tap test/*.test.mjs | tee tap.txt
           node scripts/assert-no-skips.mjs tap.txt
+
+  test-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify macOS sandbox availability
+        run: /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+
+      - name: Verify package contents
+        run: |
+          node scripts/install.mjs --build
+          diff -qr plugin dist/autoagy
+
+      - name: Run all tests
+        run: |
+          set -o pipefail
+          node --test --test-reporter=tap test/*.test.mjs | tee tap.txt
+          node scripts/assert-no-skips.mjs tap.txt

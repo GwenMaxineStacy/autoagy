@@ -15,7 +15,7 @@ import { gitMounts, investigateCommand } from '../plugin/lib/sandbox.mjs';
 
 const plugin = fileURLToPath(new URL('../plugin/', import.meta.url));
 function fixture(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autoagy-step2-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-step2-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, 'project');
   fs.mkdirSync(cwd);
@@ -205,6 +205,7 @@ test('read-only sandbox supports real git and shell pipelines while writes, secr
   }
   fs.writeFileSync(path.join(cwd, '.env'), 'synthetic-private-marker');
   fs.writeFileSync(path.join(cwd, 'note'), 'api_key=synthetic-private-marker');
+  fs.symlinkSync('.env', path.join(cwd, 'env-link'));
   git('add', 'sample');
   // Build a history fixture without committing or updating any reference in the working repository.
   const blob = git('rev-parse', ':sample').toString().trim();
@@ -214,7 +215,7 @@ test('read-only sandbox supports real git and shell pipelines while writes, secr
   assert.match(run('git cat-file -p ' + blob), /preserve/);
   assert.match(run('ls -a | grep .git'), /\.git/);
   assert.match(run('cat sample | tr a-z A-Z'), /PRESERVE/);
-  assert.doesNotMatch(run('cat .env note'), /synthetic-private-marker/);
+  assert.doesNotMatch(run('cat .env .ENV env-link note'), /synthetic-private-marker/);
   assert.match(run('echo x > created; rm sample; echo x >> sample'), /Read-only|denied/);
   assert.equal(fs.existsSync(path.join(cwd, 'created')), false);
   assert.equal(fs.readFileSync(path.join(cwd, 'sample'), 'utf8'), 'preserve');
@@ -278,7 +279,7 @@ test('credential fields and split markers never reach the reviewer as verbatim v
   const sample = 'x'.repeat(65530) + '\napi_key=' + fixtureText;
   fs.writeFileSync(path.join(cwd, 'sample'), sample);
   const output = investigateCommand({ Cwd: cwd, CommandLine: 'tail -c 21 sample | base64' }, os.homedir());
-  assert.match(output.trim(), /^exit 0(?:\ntail: .*Permission denied)?$/);
+  assert.match(output.trim(), /^exit 0(?:\n+tail: .*Permission denied)?$/);
   assert.equal(output.includes(Buffer.from(sample.slice(-21)).toString('base64')), false);
 });
 

@@ -7,7 +7,7 @@ import { nativeHook, fileIdentity } from '../plugin/lib/review.mjs';
 import { readAllDecisions } from '../plugin/lib/telemetry.mjs';
 
 function fixture(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autoagy-exemption-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-exemption-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, 'work');
   fs.mkdirSync(cwd);

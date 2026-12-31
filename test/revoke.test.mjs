@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 test('legacy preview and failed recovery preserve all files, apply removes only recorded grants', t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autoagy-revoke-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-revoke-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const put = (file, data) => {
     const name = path.join(home, '.gemini', file);
@@ -38,7 +38,7 @@ test('legacy preview and failed recovery preserve all files, apply removes only 
 });
 
 test('orphaned registration can be previewed and removed without touching settings', t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'autoagy-revoke-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-revoke-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const hooks = path.join(home, '.gemini/config/hooks.json');
   const command = path.join(home, '.gemini/autoagy/bin/tripwire.mjs');

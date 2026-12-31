@@ -4,7 +4,7 @@ autoagy 在 AGY CLI 调用工具前，用独立的只读审核员检查操作风
 
 **简体中文** · [English](README.en.md) · [审核规则与实测](docs/guardian-0.180.md) · [安全与恢复](SECURITY.md)
 
-`0.3.0` · `Linux x86-64` · `Node.js >= 20` · `AGY CLI 1.6.7 实测` · `Codex 0.180.0 核心策略对齐` · [AGPL-3.0-only](LICENSE)
+`0.3.0` · `Linux x86-64 / macOS` · `Node.js >= 20` · `AGY CLI 1.6.7 实测` · `Codex 0.180.0 核心策略对齐` · [AGPL-3.0-only](LICENSE)
 
 ## 从工具请求到裁决
 
@@ -56,14 +56,14 @@ AGY CLI 1.6.7 的隔离实测中，单条输入在约 192 KB 处出现截断，�
 | --- | --- | --- |
 | Linux x86-64 | 支持，已实测 | Node.js 20 或更高版本、GNU `timeout`、已登录的 AGY CLI。只读命令调查另需 `bubblewrap`、`prlimit`、用户命名空间和 `seccomp`。 |
 | Linux ARM64 | 未实测 | [命令沙箱](plugin/lib/sandbox.mjs) 已内置 ARM64 的 `seccomp` 规则，尚未做真机验证。 |
-| macOS，Intel 与 Apple Silicon | 暂不支持 | [入口脚本](plugin/bin/guard.sh) 依赖 `/usr/bin/timeout`，[状态锁](plugin/lib/lock.mjs) 使用 Linux `/proc`，调查沙箱也依赖 Linux。 |
+| macOS（Apple Silicon / Intel） | 支持（Apple Silicon 已实测） | Node.js 20 或更高版本、已登录的 AGY CLI。限时包装优先使用 `/usr/bin/timeout`（macOS 15+）或 Homebrew `gtimeout`，缺省回退内置 `/usr/bin/perl`；状态锁使用 `proc_pidinfo`（需 Command Line Tools / Xcode / Homebrew Python 3，或回退 `/bin/ps`）；只读命令调查使用 macOS Seatbelt（`/usr/bin/sandbox-exec`）并查找原生 Mach-O `git`。 |
 | 原生 Windows | 暂不支持 | 依赖 `/bin/sh`、POSIX 路径与权限、`process.getuid()`、Linux `/proc` 和调查沙箱。 |
 | WSL2 | 可能兼容，未承诺支持 | 尚未实测，尤其需要核实用户命名空间和沙箱能力。 |
 | WSL1 | 不支持 | 不满足本项目的 Linux 沙箱要求。 |
 
 ## 快速开始
 
-在可信的仓库根目录执行以下命令。先确认 `node` 和 `agy` 可用。插件会在 `~/.local/bin`、`/usr/local/bin` 和 `/usr/bin` 查找可执行文件。审核可能消耗模型额度，发起请求前请阅读[数据与权限边界](SECURITY.md)。
+在可信的仓库根目录执行以下命令。先确认 `node` 和 `agy` 可用。插件会在 `~/.local/bin`、`/opt/homebrew/bin`（macOS）、`/usr/local/bin` 和 `/usr/bin` 查找可执行文件。审核可能消耗模型额度，发起请求前请阅读[数据与权限边界](SECURITY.md)。
 
 ### 1. 校验并安装
 
@@ -132,7 +132,7 @@ node scripts/install.mjs --build
 diff -qr plugin dist/autoagy
 ~~~
 
-[package.json](package.json) 的 `npm test` 运行 `node --test test/*.test.mjs`。复现 CI 的零跳过检查时，在 Bash 中运行以下命令。CI 使用 Node.js 22 和 Linux 沙箱依赖。
+[package.json](package.json) 的 `npm test` 运行 `node --test test/*.test.mjs`。复现 CI 的零跳过检查时，在 Bash 中运行以下命令。CI 使用 Node.js 22，在 Linux（Ubuntu 24.04）和 macOS 15（Apple Silicon 与 Intel）上运行完整测试。
 
 ~~~sh
 set -o pipefail

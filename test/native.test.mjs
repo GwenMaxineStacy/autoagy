@@ -16,7 +16,7 @@ const event = {
 };
 
 function temporaryHome(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autoagy-native-'));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-native-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }

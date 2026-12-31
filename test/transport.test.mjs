@@ -20,7 +20,7 @@ test('a single review preserves UTF-8 and action order without an extra short tu
 });
 
 function sample(t) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'transport-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'transport-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const plan = prepareReview(evidence(40000));
   const parts = packets(plan);

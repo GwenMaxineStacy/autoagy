@@ -2,7 +2,7 @@
 
 ## 轮次、授权与裁决
 
-[原生 Hook](https://antigravity.google/docs/hooks/) 由 [hooks.json](../plugin/hooks.json) 注册。AGY CLI 1.6.6 在原生事件表中忽略 UserPromptSubmit。PreInvocation 和 PostToolUse 与 PreToolUse 共用[根会话状态](../plugin/lib/context.mjs)。普通请求由 GNU timeout 限时 105 秒，嵌套调查限时 4 秒。PreToolUse 放行只返回空 JSON 对象，AGY 继续执行自身权限检查。
+[原生 Hook](https://antigravity.google/docs/hooks/) 由 [hooks.json](../plugin/hooks.json) 注册。AGY CLI 1.6.6 在原生事件表中忽略 UserPromptSubmit。PreInvocation 和 PostToolUse 与 PreToolUse 共用[根会话状态](../plugin/lib/context.mjs)。普通请求限时 105 秒，嵌套调查限时 4 秒（使用 `/usr/bin/timeout`、Homebrew `gtimeout` 或 macOS 内置 `/usr/bin/perl` 进程组限时）。PreToolUse 放行只返回空 JSON 对象，AGY 继续执行自身权限检查。
 
 [标准熔断策略](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/ext/guardian-reviewer/src/circuit_breaker.rs) 在单轮内连续 3 次政策拒绝或最近 50 次审核累计 10 次拒绝时触发。完成的非拒绝审核与缓存命中清零连续次数并进入窗口。免审不计数。触发后阻止后续工具，PreInvocation 通过 terminationBehavior 和 injectSteps 结束本轮。已启动的外部工作无法由此撤回。新用户轮次清空两项计数。
 
@@ -32,7 +32,7 @@ AGY 1.6.7 的独立合成压力测试共发送 915,435 字节（含分段封装�
 
 [审核员](../plugin/lib/reviewer.mjs) 由 gemini-helium-low 执行。策略来自 [Codex rust-v0.180.0](https://github.com/openai/codex/tree/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/prompts/templates/guardian)，原文哈希见[对照测试](../test/guardian-parity.test.mjs)。[调查入口](../plugin/lib/investigation.mjs) 以 Hook 拒绝消息返回本地观察结果，避免 AGY 重复执行。可按绝对路径读取文件和列目录，也可指定工作目录查询 Git 历史、状态或运行只读命令。
 
-[命令沙箱](../plugin/lib/sandbox.mjs) 需要 Linux x86-64 或 arm64、可用的用户命名空间、bubblewrap、prlimit 和 seccomp。命令只看到只读系统工具和所选目录，凭据路径与检测到敏感内容的文件会被遮蔽。沙箱不可用时不降级执行。配置和识别局限见[安全说明](../SECURITY.md)。
+[命令沙箱](../plugin/lib/sandbox.mjs) 在 Linux 上需要 x86-64 或 arm64、可用的用户命名空间、bubblewrap、prlimit 和 seccomp；在 macOS 上使用系统自带的 Seatbelt（`/usr/bin/sandbox-exec`）实施默认拒绝、只读文件系统、socket/network 系统调用拦截与 CPU 时限。命令只看到只读系统工具和所选目录，凭据路径与检测到敏感内容的文件会被遮蔽。沙箱不可用时（包括嵌套沙箱环境）不降级执行。配置和识别局限见[安全说明](../SECURITY.md)。
 
 敏感路径、间接路径、命令超时和受限网络目标都会留下 `withheld` 回执。扣留记录不提供放行依据。审核员明确拒绝时，计入本轮政策拒绝次数。缺失、伪造或不匹配的回执仍使审核失败。
 
