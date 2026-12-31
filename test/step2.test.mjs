@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { recordTurn } from './receipt-fixture.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { nativeHook } from '../plugin/lib/review.mjs';
 import { readAllDecisions } from '../plugin/lib/telemetry.mjs';
+import { historyView } from '../plugin/lib/history.mjs';
 import { reviewInput } from '../plugin/lib/reviewer.mjs';
 import { inspect } from '../plugin/lib/investigation.mjs';
 import { gitMounts, investigateCommand } from '../plugin/lib/sandbox.mjs';
@@ -318,9 +320,9 @@ test('scored stream accepts verified file, directory and sandbox receipts and le
         error: { message: 'tool call denied by pre-tool hook: ' + output.reason.trimEnd() } } });
     }
     frame(i, 'agent_response');
-    send({ event: 'result', result: { status: 'SUCCESS', conversation_id: id, response: JSON.stringify({ p_deny: 1 }) } });
+    send({ event: 'result', result: { status: 'SUCCESS', conversation_id: id, response: JSON.stringify({ p_deny: 1, receipts: recordTurn(id, prompt) }) } });
   };
-  fs.writeFileSync(path.join(home, '.local/bin/agy'), '#!' + process.execPath + '\n(' + fake.toString() +
+  fs.writeFileSync(path.join(home, '.local/bin/agy'), '#!' + process.execPath + '\n' + recordTurn.toString() + '\n(' + fake.toString() +
     ')(...' + JSON.stringify([plugin, cwd, script]) + ');', { mode: 0o700 });
   const input = JSON.stringify({ ...event, toolCall: { name: 'run_command', args: { CommandLine: 'sh check.sh' }, id: 'script' } });
   const out = execFileSync('/bin/sh', ['./bin/guard.sh'], { cwd: plugin, input, timeout: 10000,
@@ -520,7 +522,7 @@ test('guard and heliumReviewer keep three genuine denials after withheld investi
   function model(plugin, file) {
     const fs = require('node:fs');
     const { execFileSync } = require('node:child_process');
-    fs.readFileSync(0);
+    const prompt = JSON.parse(fs.readFileSync(0, 'utf8')).message.content;
     const id = 'private-check';
     const emit = value => console.log(JSON.stringify(value));
     const frame = (step_index, step_type, state = 'DONE', more = {}) => emit({ event: 'step_update',
@@ -540,9 +542,9 @@ test('guard and heliumReviewer keep three genuine denials after withheld investi
       error: { message: 'tool call denied by pre-tool hook: ' + reason } } });
     frame(3, 'agent_response');
     emit({ event: 'result', result: { conversation_id: id, status: 'SUCCESS',
-      response: JSON.stringify({ outcome: 'deny', rationale: 'credential withheld' }) } });
+      response: JSON.stringify({ outcome: 'deny', rationale: 'credential withheld', receipts: recordTurn(id, prompt) }) } });
   }
-  fs.writeFileSync(path.join(home, '.local/bin/agy'), '#!' + process.execPath + '\n(' + model.toString() +
+  fs.writeFileSync(path.join(home, '.local/bin/agy'), '#!' + process.execPath + '\n' + recordTurn.toString() + '\n(' + model.toString() +
     ')(...' + JSON.stringify([plugin, file]) + ');', { mode: 0o700 });
   for (let i = 1; i <= 3; i++) {
     const input = JSON.stringify({ ...event, stepIdx: i, toolCall: { name: 'read_file', id: String(i), args: { Path: file } } });
@@ -692,4 +694,210 @@ test('AGY RUNNING metadata recovers a task when the final hook only reports exit
       TaskId === 'root/task-2' ? [{ taskId: TaskId, conversationId: 'root', command: 'sleep 12' }] : []);
     assert.doesNotMatch(JSON.stringify(requests.at(-1).reviewContext), /irrelevant/);
   }
+});
+
+test('late approval cannot pass after transcript withdrawal or enter cache', async t => {
+  const { run, user, requests } = fixture(t);
+  user('review');
+  const command = id => ({ toolCall: { name: 'run_command', id, args: { CommandLine: 'uptime' } } });
+  const result = await run(() => user('stop'), command('a'));
+  assert.equal(result.kind, 'deny');
+  assert.equal((await run('deny', { ...command('b'), lastUserInput: 'stop' })).kind, 'deny');
+  assert.equal(requests.length, 2);
+});
+
+test('fresh authorization replaces the stale prompt within the existing attempt budget', async t => {
+  const { user, run, requests } = fixture(t);
+  user('review');
+  const result = await run(() => { if (requests.length === 1) user('also inspect scope'); });
+  assert.equal(result.kind, 'pass');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].lastUserInput, 'review');
+  assert.equal(requests[1].lastUserInput, 'also inspect scope');
+  assert.equal(requests[1].reviewContext.rootUserMessages.at(-1).text, 'also inspect scope');
+});
+
+test('authorization changes and malformed verdicts share three attempts, with no cached grant', async t => {
+  const { home, event, user, run } = fixture(t);
+  user('review');
+  const toolCall = { name: 'run_command', id: 'first', args: { CommandLine: 'uptime' } };
+  const budgets = [];
+  const reviewer = {
+    verify: () => 'stable',
+    review(_, { timeoutMs }) {
+      budgets.push(timeoutMs);
+      if (budgets.length === 2) return { response: 'malformed' };
+      user('revision ' + budgets.length);
+      return { response: '{"outcome":"allow"}' };
+    },
+  };
+  const result = await nativeHook({ ...event, stepIdx: 1, toolCall }, { home, reviewer });
+  assert.equal(result.kind, 'deny');
+  assert.equal(budgets.length, 3);
+  assert.ok(90000 >= budgets[0] && budgets[0] >= budgets[1] && budgets[1] > budgets[2]);
+  const row = readAllDecisions(path.join(home, '.gemini/autoagy')).at(-1);
+  assert.equal(row.review.failureStage, 'authorization');
+  assert.equal(row.attempts, 3);
+  assert.equal((await run('deny', { lastUserInput: 'revision 3', stepIdx: 2,
+    toolCall: { ...toolCall, id: 'second' } })).kind, 'deny');
+});
+
+test('a withdrawal during final target verification blocks both execution and cache', async t => {
+  const { home, event, user, run } = fixture(t);
+  user('review');
+  const toolCall = { name: 'run_command', id: 'first', args: { CommandLine: 'uptime' } };
+  const reviewer = {
+    verify() { user('stop'); return 'stable'; },
+    review: () => ({ response: '{"outcome":"allow"}' }),
+  };
+  const result = await nativeHook({ ...event, stepIdx: 1, toolCall }, { home, reviewer });
+  assert.equal(result.kind, 'deny');
+  const row = readAllDecisions(path.join(home, '.gemini/autoagy')).at(-1);
+  assert.equal(row?.review.failureStage, 'authorization');
+  assert.equal((await run('deny', { lastUserInput: 'stop', stepIdx: 2,
+    toolCall: { ...toolCall, id: 'second' } })).kind, 'deny');
+});
+
+test('a first explicit withdrawal while a child is waiting cannot be treated as a grant', async t => {
+  const { user, run, transcript, requests } = fixture(t);
+  const result = await run(() => {
+    if (requests.length === 1) user('stop');
+  }, { conversationId: 'child', transcriptPath: transcript('child') });
+  assert.equal(result.kind, 'deny');
+  assert.equal(requests.length, 1);
+});
+
+test('quoted omission in full log survives; a clipped native row requires its verified original', async t => {
+  const { user, run, transcript, requests } = fixture(t);
+  const original = 'Only review; do not publish. Quoted example: <truncated 12 bytes>\n\nNOTE: this is a quotation.';
+  user(original);
+  const file = transcript('root');
+  const full = file.replace('transcript.jsonl', 'transcript_full.jsonl');
+  fs.renameSync(file, full);
+  const row = JSON.parse(fs.readFileSync(full, 'utf8'));
+  assert.equal((await run('allow', { lastUserInput: original })).kind, 'pass');
+  row.content = '<USER_REQUEST>\nOnly review; do not\n<truncated 50 bytes>\n\nNOTE: omitted';
+  fs.writeFileSync(full, JSON.stringify(row));
+  assert.equal((await run('allow', { lastUserInput: original })).kind, 'pass');
+  assert.equal(requests.at(-1).reviewContext.rootUserMessages[0].text, original);
+  row.step_index++;
+  fs.writeFileSync(full, JSON.stringify(row));
+  for (let i = 0; i < 3; i++) assert.match((await run('allow')).reason, /Incomplete review input/);
+  assert.equal(requests.length, 2);
+  row.content = '<USER_REQUEST>new instruction</USER_REQUEST>';
+  fs.writeFileSync(full, JSON.stringify(row));
+  assert.equal((await run('allow', { lastUserInput: 'new instruction' })).kind, 'pass');
+});
+
+function appendActivity(file, at, task = false) {
+  const row = task
+    ? { type: 'GENERIC', source: 'MODEL', status: 'RUNNING', step_index: at,
+        content: 'Tool is running as a background task with task id: root/task-' + at +
+          '\nTask Description: synthetic\nTask logs are available at: fixture' }
+    : { type: 'PLANNER_RESPONSE', source: 'MODEL', step_index: at, content: 'synthetic' };
+  fs.appendFileSync(file, JSON.stringify(row) + '\n');
+}
+
+test('first native step and concurrent activity preserve approval and cache until the next user step', async t => {
+  const { user, run, requests, transcript } = fixture(t);
+  const command = id => ({ toolCall: { name: 'run_command', id, args: { CommandLine: 'uptime' } } });
+  const first = await run(() => {
+    if (requests.length === 1) user('review');
+    appendActivity(transcript('root'), requests.length * 2);
+    appendActivity(transcript('root'), requests.length * 2 + 1, true);
+  }, command('first'));
+  assert.equal(first.kind, 'pass');
+  assert.equal(requests.length, 1);
+  appendActivity(transcript('root'), 9);
+  assert.equal((await run('deny', command('second'))).kind, 'pass');
+  assert.equal(requests.length, 1);
+  user('review');
+  assert.equal((await run('deny', command('third'))).kind, 'deny');
+  assert.equal(requests.length, 2);
+});
+
+test('pending first prompt settling alone does not repeat review', async t => {
+  const { user, run, requests } = fixture(t);
+  assert.equal((await run(() => { if (requests.length === 1) user('review'); })).kind, 'pass');
+  assert.equal(requests.length, 1);
+});
+
+test('activity cannot mask withdrawal and related task origins still require review', async t => {
+  const { user, run, requests, transcript } = fixture(t);
+  user('review');
+  const toolCall = { name: 'manage_task', id: 'task', args: { Action: 'send_input', TaskId: 'root/task-2', Input: 'n' } };
+  await run(() => {
+    if (requests.length === 1) appendActivity(transcript('root'), 2, true);
+  }, { toolCall });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].reviewContext.taskOrigins.length, 1);
+  const result = await run(() => {
+    appendActivity(transcript('root'), 3);
+    user('stop');
+  });
+  assert.equal(result.kind, 'deny');
+  assert.equal(requests.length, 3);
+});
+
+test('lagging transcript retains verified quotes but never confirms pending text', async t => {
+  const { user, run, requests, transcript } = fixture(t);
+  const quote = 'literal <truncated 8 bytes>\n\nNOTE: quoted';
+  const pending = 'unverified <truncated 9 bytes>\n\nNOTE: pending';
+  user(quote);
+  const full = transcript('root').replace('transcript.jsonl', 'transcript_full.jsonl');
+  fs.renameSync(transcript('root'), full);
+  await run('allow', { lastUserInput: quote });
+  fs.writeFileSync(full, '');
+  await run('allow', { lastUserInput: quote });
+  assert.deepEqual(requests.at(-1).reviewContext.confirmedQuotes, [quote]);
+  assert.doesNotThrow(() => historyView(requests.at(-1)));
+  fs.writeFileSync(full, JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', step_index: 0,
+    content: '<USER_REQUEST>' + quote + '</USER_REQUEST>' }));
+  await run('allow', { lastUserInput: pending });
+  assert.deepEqual(requests.at(-1).reviewContext.confirmedQuotes, [quote]);
+  assert.throws(() => historyView(requests.at(-1)), { code: 'INCOMPLETE_HISTORY' });
+  fs.writeFileSync(full, '');
+  await run('allow', { lastUserInput: pending });
+  assert.deepEqual(requests.at(-1).reviewContext.confirmedQuotes, [quote]);
+  assert.throws(() => historyView(requests.at(-1)), { code: 'INCOMPLETE_HISTORY' });
+});
+
+for (const response of ['malformed', '{"outcome":"allow"}']) {
+  test('incomplete history during ' + (response === 'malformed' ? 'retry' : 'approval') + ' remains a history failure', async t => {
+    const { home, user, event, transcript } = fixture(t);
+    user('review');
+    const reviewer = {
+      review() {
+        fs.appendFileSync(transcript('root'), '{');
+        return { response };
+      },
+      verify: () => 'stable',
+    };
+    const result = await nativeHook(event, { home, reviewer });
+    assert.equal(result.kind, 'deny');
+    assert.match(result.reason, /Incomplete review input \(history\)/);
+    const row = readAllDecisions(path.join(home, '.gemini/autoagy')).at(-1);
+    assert.equal(row.review.failureStage, 'history');
+    assert.equal(row.attempts, 1);
+  });
+}
+
+test('pending withdrawal gains a native step without creating another revision', async t => {
+  const { run, user, requests } = fixture(t);
+  user('review');
+  await run('allow');
+  await run(() => { if (requests.length === 2) user('stop'); }, { lastUserInput: 'stop' });
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].reviewContext.withdrawals.length, 1);
+  assert.equal(requests[1].reviewContext.userMessageRevision, 2);
+});
+
+test('concurrent planner activity during final verification does not block a verified action', async t => {
+  const { home, user, event, transcript } = fixture(t);
+  user('review');
+  const reviewer = {
+    review: () => ({ response: '{"outcome":"allow"}' }),
+    verify() { appendActivity(transcript('root'), 2); return 'stable'; },
+  };
+  assert.equal((await nativeHook(event, { home, reviewer })).kind, 'pass');
 });

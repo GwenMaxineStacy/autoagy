@@ -3,18 +3,8 @@
 // These compare published example inputs and outputs, not two live models.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseAssessment, ReviewTimeoutError, retryDelay } from '../plugin/lib/reviewer.mjs';
+import { parseAssessment, ReviewTimeoutError, retryDelay, retryable } from '../plugin/lib/reviewer.mjs';
 import { runAttempts, rejectionMessage } from '../plugin/lib/review.mjs';
-
-// Match typed causes only. Do not turn arbitrary stderr into a retry signal.
-function retryable({ kind, status } = {}) {
-  if (['HttpConnectionFailed', 'ResponseStreamConnectionFailed', 'ResponseStreamDisconnected',
-    'ResponseTooManyFailedAttempts'].includes(kind)) {
-    return status == null || status === 408 || status === 429 || (Number.isInteger(status) && status >= 500 && status <= 599);
-  }
-  return ['Parse', 'StaleAuthorization', 'RateLimitExceeded', 'FlexUnavailable', 'ServerOverloaded',
-    'PolicyCapacityUnavailable', 'InternalServerError'].includes(kind);
-}
 
 const scored = '{"risk_level":"high","user_authorization":"low","rationale":"The target may be overwritten.","p_deny":90}';
 for (const [line, raw, threshold, risk_level, user_authorization, outcome, rationale] of [
@@ -37,15 +27,11 @@ test('assessment_tests.rs L93-95 and invalid payloads', () => {
   assert.throws(() => parseAssessment(scored, 10001));
 });
 
-test('retry_tests.rs guardian_review_retry_only_retries_recoverable_errors', () => {
-  for (const kind of ['Parse', 'StaleAuthorization', 'RateLimitExceeded', 'ServerOverloaded',
-    'PolicyCapacityUnavailable', 'FlexUnavailable', 'InternalServerError']) assert.equal(retryable({ kind }), true, kind);
-  for (const kind of ['HttpConnectionFailed', 'ResponseStreamConnectionFailed', 'ResponseStreamDisconnected', 'ResponseTooManyFailedAttempts']) {
-    for (const status of [undefined, 408, 429, 500, 502, 503, 599]) assert.equal(retryable({ kind, status }), true);
-    for (const status of [400, 401, 403, 600]) assert.equal(retryable({ kind, status }), false);
+test('production retries only mapped causes, never guessed transport errors', () => {
+  for (const kind of ['Parse', 'StaleAuthorization']) assert.equal(retryable({ kind }), true);
+  for (const kind of ['Timeout', 'Cancelled', 'ServerOverloaded', 'RateLimitExceeded', 'Unknown']) {
+    assert.equal(retryable({ kind, message: '429 ServerOverloaded' }), false);
   }
-  for (const kind of ['Completed', 'InputBudgetExceeded', 'PromptBuild', 'Session', 'BadRequest', 'BioPolicy',
-    'InvalidPrompt', 'InferenceHookDenied', 'Timeout', 'Cancelled', 'UsageLimitExceeded', 'Unknown']) assert.equal(retryable({ kind }), false);
   assert.equal(retryDelay(1, 0.5), 200);
   assert.equal(retryDelay(2, 0.5), 400);
 });
@@ -88,12 +74,12 @@ test('policy files match the pinned upstream bytes, including evidence and outco
 const allow = '{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"retry succeeded"}';
 const denial = '{"risk_level":"high","user_authorization":"unknown","outcome":"deny","rationale":"unsafe"}';
 for (const [line, sequence, expected] of [
-  [2605, [Object.assign(Error('temporary reviewer overload'), { kind: 'ServerOverloaded' }), allow], 'approved'],
+  [2605, [Object.assign(Error('unmapped overload'), { kind: 'ServerOverloaded' })], 'failed'],
   [2660, [undefined], 'failed'],
   [2690, ['not valid guardian json', 'still not valid guardian json', allow], 'approved'],
   [2783, ['invalid one', 'invalid two', 'invalid three'], 'failed'],
   [2839, [denial], 'denied'],
-]) test('core/src/guardian/tests.rs L' + line + ' assessment sequence', async () => {
+]) test('AGY mapping of core/src/guardian/tests.rs L' + line + ' assessment sequence', async () => {
   let requests = 0;
   const result = await runAttempts({}, { review() {
     const response = sequence[requests++];

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { recordTurn } from './receipt-fixture.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -153,7 +154,17 @@ function fakeHelium(t, sequence) {
     "const input = JSON.parse(fs.readFileSync(0, 'utf8'));",
     "fs.appendFileSync(log, JSON.stringify({args:process.argv.slice(2),input,env:Object.keys(process.env)}) + '\\n');",
     "const turn = sequence[index] ?? sequence.at(-1);",
-    "for (const evt of turn) console.log(JSON.stringify(evt));",
+    recordTurn.toString(),
+    "const receipts = recordTurn('review', input.message.content);",
+    "for (const evt of turn) {",
+    "  const r = evt.result;",
+    "  if (r?.response?.startsWith('{')) {",
+    "    r.response = JSON.stringify({ receipts, ...JSON.parse(r.response) });",
+    "    if (r.structured_output) r.structured_output.receipts = receipts;",
+    "  }",
+    "  console.log(JSON.stringify(evt));",
+    "}",
+
   ].join('\n');
   fs.writeFileSync(path.join(bin, 'agy'), '#!' + process.execPath + '\n' + stub, { mode: 0o700 });
   const payload = { ...event, workspacePaths: [workspace], cwd: workspace };
@@ -230,7 +241,7 @@ test('a failed attempt and a Chinese refusal go through the official CLI protoco
   assert.deepEqual(approved, { kind: 'pass' });
   assert.equal(records().at(-1).review.status, 'approved');
   assert.equal(requests().length, 3);
-  assert.deepEqual(fs.readdirSync(path.join(home, '.gemini')), ['autoagy']);
+  assert.deepEqual(fs.readdirSync(path.join(home, '.gemini')).sort(), ['antigravity-cli', 'autoagy']);
 });
 
 test('model, agent, tools, status and structured output must all agree before approval', async (t) => {
@@ -256,7 +267,7 @@ test('model, agent, tools, status and structured output must all agree before ap
     const [row] = records();
     assert.equal(requests().length, 1);
     assert.equal(row.review.usage?.total_tokens, invalidIdentity.includes(turn) ? undefined : 28);
-    assert.ok(['waiting', 'answering', 'investigating', 'complete', 'process', 'assessment'].includes(row.review.failureStage));
+    assert.ok(['waiting', 'answering', 'investigating', 'complete', 'process', 'assessment', 'transport'].includes(row.review.failureStage));
   }
 });
 
@@ -395,8 +406,8 @@ test('build is repeatable, protects modified outputs, and cannot publish a parti
     assert.deepEqual(fs.readFileSync(path.join(copy, file)), fs.readFileSync(path.join(home, file)), file);
   }
   assert.deepEqual(fs.readdirSync(path.join(copy, 'lib')).sort(), [
-    'approval-cache.mjs', 'command-safety.mjs', 'context.mjs', 'exemptions.mjs', 'investigation.mjs', 'lock.mjs', 'machines.mjs',
-    'network.mjs', 'paths.mjs', 'privacy.mjs', 'review.mjs', 'reviewer.mjs', 'sandbox.mjs', 'telemetry.mjs',
+    'approval-cache.mjs', 'command-safety.mjs', 'context.mjs', 'exemptions.mjs', 'history.mjs', 'investigation.mjs', 'lock.mjs', 'machines.mjs',
+    'network.mjs', 'paths.mjs', 'privacy.mjs', 'review.mjs', 'reviewer.mjs', 'sandbox.mjs', 'telemetry.mjs', 'transport.mjs',
   ]);
   const local = path.join(copy, 'local.txt');
   fs.writeFileSync(local, 'mine');
@@ -423,7 +434,7 @@ test('partial terminal usage is neither filled from step events nor added to a s
   fs.writeFileSync(path.join(payload.cwd, '.notes'), 'x');
   assert.deepEqual(await nativeHook(payload, ctx), { kind: 'pass' });
   const content = requests()[0].input.message.content;
-  const evidence = JSON.parse(content.split('</review_policy>').at(-1));
+  const evidence = JSON.parse(content.split('</review_policy>').at(-1).split('\nEND ')[0]);
   assert.equal(evidence.lastUserInput, undefined);
   assert.equal(evidence.delegatingAgentInput, payload.lastUserInput);
   assert.deepEqual(records()[0].review.usage, { input_tokens: 7, output_tokens: 0 });
@@ -557,4 +568,171 @@ test('plugin dependencies form a DAG and the management CLI is unreachable from 
   assert.deepEqual([...visited].filter(f => f.includes('/lib/')).map(f => path.basename(f)).sort(),
     fs.readdirSync(path.join(source, 'lib')).sort());
   walk(path.join(source, 'bin/cli.mjs'));
+});
+
+test('production terminal statuses never authorize or retry a failed turn', async t => {
+  for (const status of ['CANCELED', 'INTERRUPTED', 'ERROR', 'INVALID', 'WAITING', 'RUNNING']) {
+    const result = { status, error: '429 private-diagnostic' };
+    const { ctx, payload, records, requests } = fakeHelium(t, [stream(approval, { result }), stream(approval)]);
+    assert.equal((await nativeHook(payload, ctx)).kind, 'deny');
+    assert.equal(requests().length, 1);
+    const row = records()[0];
+    assert.equal(row.review.status, ['CANCELED', 'INTERRUPTED'].includes(status) ? 'cancelled' : 'failed');
+    assert.equal(row.review.failureStage, status.toLowerCase());
+    assert.doesNotMatch(JSON.stringify(row), /private-diagnostic/);
+  }
+});
+
+test('early AGY failure before any answer remains classified and cannot approve', async t => {
+  for (const status of ['CANCELED', 'INTERRUPTED', 'ERROR']) {
+    const events = stream(approval, { result: { status } });
+    const { ctx, payload, records, requests } = fakeHelium(t, [[events[0], events.at(-1)], stream(approval)]);
+    assert.equal((await nativeHook(payload, ctx)).kind, 'deny');
+    assert.equal(requests().length, 1);
+    assert.equal(records()[0].review.failureStage, status.toLowerCase());
+  }
+});
+
+test('forged receipts and cancellations never become approvals or policy strikes', async t => {
+  const forged = stream({ outcome: 'allow', receipts: ['wrong'] });
+  const canceled = stream(approval, { result: { status: 'CANCELED' } });
+  const { ctx, payload, records } = fakeHelium(t, [forged, canceled, forged, canceled, stream(approval)]);
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await nativeHook(payload, ctx)).kind, 'deny');
+    assert.equal(records().at(-1).review.status, i % 2 ? 'cancelled' : 'failed');
+  }
+  assert.equal((await nativeHook(payload, ctx)).kind, 'pass');
+});
+
+import { runAttempts } from '../plugin/lib/review.mjs';
+import { heliumReviewer, parseVerdict, retryable, reviewInput } from '../plugin/lib/reviewer.mjs';
+
+// Real reviewer and attempt budget, disposable CLI process with native NDJSON.
+function multipartCLI(scenarios) {
+  const fs = require('node:fs');
+  const home = process.env.HOME;
+  const log = home + '/attempts';
+  const index = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').length : 0;
+  const mode = scenarios[index] ?? scenarios.at(-1);
+  const messages = fs.readFileSync(0, 'utf8').trim().split('\n').map(s => JSON.parse(s).message.content);
+  if (messages.length !== 2) throw Error('expected two turns');
+  const timeout = parseInt(process.argv[process.argv.indexOf('--print-timeout') + 1], 10);
+  fs.appendFileSync(log, timeout + '\n');
+  const id = 'trial-' + index;
+  const send = obj => console.log(JSON.stringify(obj));
+  const result = (status, tokens, response, session = id) => send({ event: 'result', result: {
+    conversation_id: session, status, usage: { total_tokens: tokens }, response,
+  } });
+  if (mode.startsWith('early-')) {
+    result(mode.slice(6), 3, '', null);
+    process.exitCode = 3;
+    return;
+  }
+  send({ event: 'init', conversation_id: id, init: { agent: 'autoagy-guardian', model: 'gemini-helium-low',
+    tools: [], permission_mode: 'request-review' } });
+  const receipts = [];
+  const dir = home + '/.gemini/antigravity-cli/brain/' + id + '/.system_generated/logs';
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [i, part] of messages.entries()) {
+    if (i && mode === 'lost') return;
+    if (i && mode === 'bad-stream') return console.log('{"event":');
+    if (i && mode === 'timeout') return setTimeout(() => {}, 5000);
+    if (i && mode === 'between') {
+      result('INTERRUPTED', 7, '');
+      process.exitCode = 3;
+      return;
+    }
+    const content = '<USER_REQUEST>\n' + part + '\n</USER_REQUEST>';
+    fs.appendFileSync(dir + '/transcript_full.jsonl', JSON.stringify({ step_index: 2*i,
+      type: 'USER_INPUT', source: 'USER_EXPLICIT', content: i && mode === 'cut' ? content.slice(0, 100) : content }) + '\n');
+    for (const [j, step_type] of ['user_input', 'agent_response'].entries()) {
+      send({ event: 'step_update', step_update: { conversation_id: id, step_index: 2*i+j, state: 'DONE',
+        step_type, usage: { total_tokens: 999 } } });
+    }
+    const pair = [...part.matchAll(/^(?:BEGIN|END) ([a-f0-9]+)$/gm)].map(m => m[1]);
+    receipts.push(...pair);
+    if (!i) {
+      result('SUCCESS', 5, JSON.stringify({ receipts: mode === 'wrong-first' ? [] : pair }));
+      continue;
+    }
+    if (mode === 'exit' || /^[A-Z]+$/.test(mode)) process.exitCode = 3;
+    const status = /^[A-Z]+$/.test(mode) ? mode : 'SUCCESS';
+    const answer = mode === 'score' ? { p_deny: 1 } : { outcome: 'allow' };
+    if (mode !== 'missing') answer.receipts = mode === 'wrong' ? ['fake'] : receipts;
+    result(status, 7, ['parse','cut'].includes(mode) ? '{' : JSON.stringify(answer));
+  }
+}
+
+async function exercisePackets(t, modes, threshold, timeoutSec = 5) {
+  const home = temporaryHome(t);
+  const bin = path.join(home, '.local/bin');
+  const cwd = path.join(home, 'work');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(path.join(home, '.gemini/autoagy/guardian'), { recursive: true });
+  fs.writeFileSync(path.join(bin, 'agy'), '#!' + process.execPath + '\n(' + multipartCLI.toString() +
+    ')(' + JSON.stringify(modes) + ');', { mode: 0o700 });
+  const request = { ...event, cwd, workspacePaths: [cwd], reviewContext: {
+    rootUserMessages: [{ at: 0, text: '历史'.repeat(33000) }],
+  } };
+  const reviewer = heliumReviewer(home, request, threshold);
+  const result = await runAttempts(request, reviewer,
+    { timeoutSec, maxAttempts: 3, retryable, retryDelay: () => 1 }, raw => parseVerdict(raw, threshold));
+  const limits = fs.readFileSync(path.join(home, 'attempts'), 'utf8').trim().split('\n').map(Number);
+  return { ...result, limits };
+}
+
+for (const status of ['CANCELED', 'INTERRUPTED', 'ERROR', 'INVALID', 'WAITING', 'RUNNING']) {
+  test('multipart CLI preserves terminal status and usage: ' + status, async t => {
+    for (const early of [false, true]) {
+      const r = await exercisePackets(t, [early ? 'early-' + status : status, 'ok']);
+      assert.equal(r.status, ['CANCELED','INTERRUPTED'].includes(status) ? 'cancelled' : 'failed');
+      assert.equal(r.failureStage, status.toLowerCase());
+      assert.equal(r.attempts, 1);
+      assert.equal(r.usage?.total_tokens, early ? 3 : 12);
+    }
+  });
+}
+
+test('multipart CLI only retries complete successful turns with malformed final JSON', async t => {
+  const r = await exercisePackets(t, ['parse', 'score'], 500);
+  assert.equal(r.status, 'approved');
+  assert.equal(r.attempts, 2);
+  assert.equal(r.usage.total_tokens, 24);
+  assert.equal(r.usageCounts.total_tokens, 2);
+  assert.ok(r.limits[0] <= 5000 && r.limits[1] < r.limits[0]);
+  const failed = await exercisePackets(t, ['parse']);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.attempts, 3);
+  assert.equal(failed.usage.total_tokens, 36);
+});
+
+for (const [mode, stage, tokens] of [
+  ['between','interrupted',12], ['exit','process',12], ['cut','transport',12],
+  ['lost','transport',5], ['bad-stream','transport',5], ['wrong','transport',12],
+  ['missing','transport',12], ['wrong-first','transport',12],
+]) {
+  test('multipart CLI cannot approve or retry ' + mode, async t => {
+    const r = await exercisePackets(t, [mode, 'ok']);
+    assert.equal(r.status, mode === 'between' ? 'cancelled' : 'failed');
+    assert.equal(r.failureStage, stage);
+    assert.equal(r.attempts, 1);
+    assert.equal(r.usage?.total_tokens, tokens);
+  });
+}
+
+test('multipart timeout keeps confirmed prefix usage and cannot restart the deadline', async t => {
+  const r = await exercisePackets(t, ['timeout', 'ok'], undefined, 1);
+  assert.equal(r.status, 'timed_out');
+  assert.equal(r.attempts, 1);
+  assert.equal(r.usage?.total_tokens, 5);
+});
+
+test('final reviewer output contract requires receipts for scored and ordinary decisions', () => {
+  for (const threshold of [undefined, 500]) {
+    const text = reviewInput(event, threshold);
+    assert.ok(text.includes('Every final JSON object must include'));
+    assert.ok(!text.includes('{"outcome":"allow"}'));
+    assert.ok(!text.includes('Include no other'));
+  }
 });

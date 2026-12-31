@@ -4,11 +4,11 @@ import { isDeepStrictEqual } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { turnContext } from './context.mjs';
+import { authorizationSnapshot, canRefreshAuthorization, turnContext } from './context.mjs';
 import { classify } from './exemptions.mjs';
 import { approvalCache } from './approval-cache.mjs';
 import { inspect } from './investigation.mjs';
-import { denyThreshold, heliumReviewer, MODEL, parseVerdict, retryable, retryDelay, InvalidReviewError, ReviewTimeoutError } from './reviewer.mjs';
+import { denyThreshold, heliumReviewer, MODEL, parseVerdict, retryable, retryDelay, InvalidReviewError, ReviewCancelledError, ReviewTimeoutError } from './reviewer.mjs';
 import { appendDecision, sumUsage } from './telemetry.mjs';
 import { hook, attempts } from './machines.mjs';
 
@@ -126,6 +126,14 @@ export async function runAttempts(prompt, reviewer, options, parseAssessment) {
       cleanupFailures: reports.filter(a => a.cleanupFailed).length, attempts: count, latencyMs: Math.round(performance.now() - started), ...sumUsage(reports) };
   };
   while (state === 'ready') {
+    if (count && options.refresh && remaining() > 0) {
+      try {
+        ({ prompt, reviewer } = options.refresh());
+      } catch (error) {
+        move('fail');
+        return finish({ failureStage: error?.code === 'INCOMPLETE_HISTORY' ? 'history' : 'authorization' });
+      }
+    }
     const timeoutMs = Math.min(remaining(), Math.floor(attemptTimeoutSec * 1000));
     if (timeoutMs < 1) {
       move('expire');
@@ -142,14 +150,23 @@ export async function runAttempts(prompt, reviewer, options, parseAssessment) {
       } });
       assessment = parseAssessment(raw);
       if (!['allow', 'deny'].includes(assessment?.outcome)) throw new InvalidReviewError('Invalid outcome');
+      if (assessment.outcome === 'allow' && options.current && !options.current()) {
+        throw Object.assign(new Error('Authorization changed'), { kind: 'StaleAuthorization' });
+      }
     } catch (error) {
+      if (error instanceof ReviewCancelledError) {
+        move('cancel');
+        return finish({ failureStage: error.stage });
+      }
+      const stale = error?.kind === 'StaleAuthorization';
       if (remaining() <= 0 || count === maxAttempts || error instanceof InvalidReviewError || !retryable(error)) {
         move(remaining() <= 0 || error instanceof ReviewTimeoutError ? 'expire' : 'fail');
-        const failureStage = error instanceof InvalidReviewError ? error.stage ?? 'assessment' : undefined;
+        const failureStage = error?.code === 'INCOMPLETE_HISTORY' ? 'history'
+          : stale ? 'authorization' : error instanceof InvalidReviewError ? error.stage ?? 'assessment' : undefined;
         return finish({ error: error?.message ?? String(error), ...(failureStage ? { failureStage } : {}) });
       }
       move('retry');
-      const delay = Math.min(remaining(), retryDelay(count));
+      const delay = stale ? 0 : Math.min(remaining(), retryDelay(count));
       if (delay > 0) await sleep(delay);
       move('resume');
       continue;
@@ -186,6 +203,7 @@ export function outcome(state, reason) {
     case 'timed_out': return { kind: 'deny', reason: TIMEOUT_INSTRUCTIONS };
     case 'missing_evidence': return { kind: 'deny', reason: 'Review could not verify the local target. Inspect the exact script or deletion target before requesting a new review.' };
     case 'target_changed': return { kind: 'deny', reason: 'File target changed during review. Recheck the target and request fresh review.' };
+    case 'cancelled': return { kind: 'deny', reason: 'Review cancelled. The action was not executed.' };
     case 'failed': return { kind: 'deny', reason: fail };
     default: throw Error('Incomplete hook');
   }
@@ -208,9 +226,12 @@ export async function nativeHook(event, { reviewer, home = os.homedir() } = {}) 
       const turn = turnContext(dataDirectory(home), event);
       if (turn.kind === 'stop' && event.hookEventName === 'PreInvocation') return { kind: 'deny', reason: turn.reason };
       return { kind: 'pass' };
-    } catch { return { kind: 'deny', reason: 'Cannot verify conversation state.' }; }
+    } catch (error) {
+      return { kind: 'deny', reason: error.code === 'INCOMPLETE_HISTORY'
+        ? 'Incomplete review history. No policy decision was made.' : 'Cannot verify conversation state.' };
+    }
   }
-  let turn, context;
+  let turn, context, authorization;
   let state = hook.start;
   let dir, reason, backend, rule, cache;
   let result = { attempts: 0, latencyMs: 0 };
@@ -220,9 +241,12 @@ export async function nativeHook(event, { reviewer, home = os.homedir() } = {}) 
       dir = dataDirectory(home);
       turn = turnContext(dir, event);
       if (turn.kind === 'stop') return { kind: 'deny', reason: turn.reason };
-      if (['lookup', 'review'].includes(scope.kind)) context = turn.context();
+      if (['lookup', 'review'].includes(scope.kind)) {
+        context = turn.context();
+        authorization = authorizationSnapshot(context, event);
+      }
       if (scope.kind === 'lookup') {
-        scope = { ...scope, revision: [turn.revision, context.projectRules, process.env.AUTOAGY_DENY_THRESHOLD_BASIS_POINTS] };
+        scope = { ...scope, revision: [authorization, process.env.AUTOAGY_DENY_THRESHOLD_BASIS_POINTS] };
       }
     }
     state = hook.next(state, scope.kind);
@@ -241,12 +265,22 @@ export async function nativeHook(event, { reviewer, home = os.homedir() } = {}) 
       // A fresh mandatory review retires only the matching action approval,
       // even when the new review fails or denies the action.
       cache = approvalCache(dir, event, scope, identity);
+      const current = () => {
+        const next = turn.refresh();
+        return next.kind === 'continue' && authorization === authorizationSnapshot(next.context(), event);
+      };
       const entry = cache.lookup();
       if (state === 'looking_up') {
         state = hook.next(state, entry.kind);
         if (state === 'validating') {
           const latest = fileIdentity(event, scope.target);
-          state = hook.next(state, isDeepStrictEqual(identity, latest) ? 'stable' : 'changed');
+          if (!current()) {
+            cache.discard();
+            result.failureStage = 'authorization';
+            state = hook.next(state, 'error');
+          } else {
+            state = hook.next(state, isDeepStrictEqual(identity, latest) ? 'stable' : 'changed');
+          }
           if (state === 'reviewing') {
             cache.discard();
             cache = approvalCache(dir, event, scope, latest);
@@ -255,30 +289,60 @@ export async function nativeHook(event, { reviewer, home = os.homedir() } = {}) 
         }
       }
       if (state === 'reviewing') {
-        const request = { ...event, reviewContext: context };
+        let request = { ...event, reviewContext: context };
         const threshold = denyThreshold();
         backend = reviewer ?? heliumReviewer(home, request, threshold);
-        result = await runAttempts(request, backend, budget, raw => parseVerdict(raw, threshold));
+        const refresh = () => {
+          const next = turn.refresh();
+          if (next.kind !== 'continue') throw Error('Stopped turn');
+          const fresh = next.context();
+          if (!canRefreshAuthorization(context, fresh)) throw Error('Authorization withdrawn');
+          const updated = authorizationSnapshot(fresh, event);
+          if (authorization !== updated) {
+            authorization = updated;
+            turn = next;
+            context = fresh;
+            request = { ...event, reviewContext: fresh };
+            if (event.rootConversationId === event.conversationId) {
+              request.lastUserInput = fresh.rootUserMessages.at(-1)?.text;
+            }
+            backend = reviewer ?? heliumReviewer(home, request, threshold);
+          }
+          return { prompt: request, reviewer: backend };
+        };
+        result = await runAttempts(request, backend, { ...budget, current, refresh }, raw => parseVerdict(raw, threshold));
         state = hook.next(state, result.status);
         reason = result.assessment?.rationale;
         if (state !== 'checking') cache.discard();
         if (state === 'checking') {
           const check = isDeepStrictEqual(fileIdentity(event, scope.target), identity) ? backend.verify(result.observed) : 'changed';
-          if (check === 'stable' && scope.kind === 'lookup' && result.attempts === 1) cache.save();
-          if (check !== 'stable') cache.discard();
-          state = hook.next(state, check);
+          if (check === 'stable' && !current()) {
+            cache.discard();
+            result.failureStage = 'authorization';
+            state = hook.next(state, 'error');
+          } else {
+            if (check !== 'stable') cache.discard();
+            state = hook.next(state, check);
+          }
         }
       }
     }
-  } catch {
+  } catch (error) {
+    if (error.code === 'INCOMPLETE_HISTORY') result.failureStage = 'history';
     cache?.discard();
     state = hook.next(state, 'error');
   }
-  let output = outcome(state, reason);
+  let output = result.failureStage === 'authorization'
+    ? { kind: 'deny', reason: 'User instructions changed during review. Request a new review.' }
+    : ['history', 'transport'].includes(result.failureStage)
+      ? { kind: 'deny', reason: 'Incomplete review input (' + result.failureStage + '). No policy decision was made.' }
+      : outcome(state, reason);
   if (turn && (state === 'cached' || result.attempts)) {
     try {
       const status = turn.finish(state === 'denied' ? 'denial' : 'nonDenial');
+      if (status.kind === 'continue' && state === 'approved' && result.attempts === 1) cache.save();
       if (status.kind !== 'continue') {
+        if (status.kind === 'stale') result.failureStage ??= 'authorization';
         cache?.discard();
         output = { kind: 'deny', reason: state === 'denied' ? output.reason + '\n' + status.reason : status.reason };
       }

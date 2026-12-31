@@ -47,17 +47,17 @@ export const hook = machine('received', {
   looking_up: { hit: 'validating', miss: 'reviewing', error: 'failed' },
   validating: { stable: 'cached', changed: 'reviewing', error: 'failed' },
   inspecting: { search: 'searching', report: 'reported', reject: 'blocked', error: 'failed' },
-  reviewing: { approved: 'checking', denied: 'denied', timed_out: 'timed_out', failed: 'failed', error: 'failed' },
+  reviewing: { cancelled: 'cancelled', approved: 'checking', denied: 'denied', timed_out: 'timed_out', failed: 'failed', error: 'failed' },
   checking: { stable: 'approved', missing: 'missing_evidence', changed: 'target_changed', error: 'failed' },
-  searching: {}, blocked: {}, reported: {}, exempted: {}, cached: {}, failed: {}, approved: {}, denied: {}, timed_out: {}, missing_evidence: {}, target_changed: {},
-}, ['searching', 'blocked', 'reported', 'exempted', 'cached', 'failed', 'approved', 'denied', 'timed_out', 'missing_evidence', 'target_changed']);
+  cancelled: {}, searching: {}, blocked: {}, reported: {}, exempted: {}, cached: {}, failed: {}, approved: {}, denied: {}, timed_out: {}, missing_evidence: {}, target_changed: {},
+}, ['cancelled', 'searching', 'blocked', 'reported', 'exempted', 'cached', 'failed', 'approved', 'denied', 'timed_out', 'missing_evidence', 'target_changed']);
 
 export const attempts = machine('ready', {
-  ready: { begin: 'running', expire: 'timed_out' },
-  running: { allow: 'approved', deny: 'denied', expire: 'timed_out', fail: 'failed', retry: 'backoff' },
+  ready: { begin: 'running', fail: 'failed', expire: 'timed_out' },
+  running: { cancel: 'cancelled', allow: 'approved', deny: 'denied', expire: 'timed_out', fail: 'failed', retry: 'backoff' },
   backoff: { resume: 'ready' },
-  approved: {}, denied: {}, timed_out: {}, failed: {},
-}, ['approved', 'denied', 'timed_out', 'failed']);
+  cancelled: {}, approved: {}, denied: {}, timed_out: {}, failed: {},
+}, ['cancelled', 'approved', 'denied', 'timed_out', 'failed']);
 
 export const session = machine('start', {
   start: { init: 'waiting' },

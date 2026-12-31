@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { revoked } from './exemptions.mjs';
 import { acquire, release } from './lock.mjs';
+import { readHistory } from './history.mjs';
 import { flow } from './machines.mjs';
 import { isWithin } from './paths.mjs';
 import { privatePath, redact } from './privacy.mjs';
@@ -19,19 +20,22 @@ function read(file, privateFile = false) {
   finally { fs.closeSync(fd); }
 }
 
-function transcript(home, event, id) {
-  const messages = [], tasks = [];
-  if (!event.transcriptPath) return { messages, tasks };
+function transcript(home, event, id, previous = []) {
+  const tasks = [];
+  if (!event.transcriptPath) return { messages: [], tasks };
   const file = event.transcriptPath.replace(/^~\//, () => home + '/');
   const brain = ['antigravity-cli', 'antigravity', 'antigravity-ide'].map(app => path.join(home, '.gemini', app, 'brain'))
     .find(base => file === path.join(base, event.conversationId, '.system_generated/logs', path.basename(file)));
   if (!brain || ![id, event.conversationId].every(x => /^[\w-]+$/.test(x)) ||
       !/^transcript(?:_full)?\.jsonl$/.test(path.basename(file))) throw Error('Unexpected transcript');
   const logs = path.join(brain, id, '.system_generated/logs');
-  const source = read(path.join(logs, 'transcript_full.jsonl'), true) || read(path.join(logs, 'transcript.jsonl'), true);
-  for (const line of source.split('\n')) {
-    if (!line.trim()) continue;
-    const row = JSON.parse(line);
+  const full = read(path.join(logs, 'transcript_full.jsonl'), true);
+  const source = full || read(path.join(logs, 'transcript.jsonl'), true);
+  let rows;
+  try { rows = source.split('\n').filter(line => line.trim()).map(line => JSON.parse(line)); }
+  catch { throw Object.assign(Error('Unreadable history'), { code: 'INCOMPLETE_HISTORY' }); }
+  const history = readHistory(rows, id, { full: Boolean(full), previous });
+  for (const row of rows) {
     if (typeof row.content !== 'string') continue;
     // AGY 1.6.7 may return only the final exit status to the tool hook.
     // Accept the native RUNNING envelope, never arbitrary command output.
@@ -40,13 +44,9 @@ function transcript(home, event, id) {
       const taskId = id + '/task-' + row.step_index;
       const match = /^(?:Created At: [^\r\n]+\r?\n)?Tool is running as a background task with task id: ([\w/-]+)\r?\nTask Description: ([^\r\n]+)\r?\nTask logs are available at: /.exec(row.content);
       if (match && match[1] === taskId) tasks.push({ taskId, conversationId: id, command: redact(match[2]) });
-      continue;
     }
-    if (row.type !== 'USER_INPUT' || row.source !== 'USER_EXPLICIT') continue;
-    const request = /^\s*<USER_REQUEST>([\s\S]*)<\/USER_REQUEST>/.exec(row.content);
-    messages.push({ at: row.step_index ?? messages.length, text: redact((request ? request[1] : row.content).trim()) });
   }
-  return { messages, tasks };
+  return { ...history, tasks };
 }
 
 function rules(event) {
@@ -135,6 +135,32 @@ function advance(state, action, fresh = false) {
     : { kind: phase };
 }
 
+// The root revision distinguishes repeated instructions. Persisting a pending
+// message only replaces its temporary step ID. Activity and quote provenance
+// remain available to the reviewer but do not change the grant.
+export function authorizationSnapshot(context, event) {
+  const { activity, confirmedQuotes, rootUserMessages, withdrawals, ...binding } = context;
+  return digest({
+    ...binding,
+    rootUserMessages: rootUserMessages.map(row => row.text),
+    withdrawals: withdrawals.map(row => row.text),
+    mode: event.mode, permissionMode: event.permissionMode, sandbox: event.sandbox,
+    sandboxPermissions: event.sandboxPermissions ?? event.sandbox_permissions,
+    additionalPermissions: event.additionalPermissions ?? event.additional_permissions,
+    escalation: event.escalation, retryReason: event.retryReason,
+  });
+}
+
+// A worker can see its first explicit root message while review is in flight.
+// Check every newly arrived message, including that first one.
+export function canRefreshAuthorization(previous, next) {
+  const prior = previous.rootUserMessages;
+  const fresh = next.rootUserMessages;
+  return fresh.length >= prior.length &&
+    prior.every((row, i) => row.text === fresh[i].text) &&
+    !fresh.slice(prior.length).some(row => revoked(row.text));
+}
+
 export function turnContext(dir, event) {
   const root = event.rootConversationId ?? event.conversationId;
   if (typeof root !== 'string' || !root.trim() || typeof event.conversationId !== 'string' || !event.conversationId.trim()) {
@@ -145,8 +171,9 @@ export function turnContext(dir, event) {
   const delegated = root !== event.conversationId;
   const trusted = event.rootConversationId === event.conversationId;
   const snapshot = transaction(file, state => {
-    const { messages, tasks: running } = event.rootConversationId
-      ? transcript(home, event, root) : { messages: [], tasks: [] };
+    const verified = state.verifiedUsers ? state.users.filter(row => Number.isSafeInteger(row.at)) : [];
+    const { messages, tasks: running, activity = [] } = event.rootConversationId
+      ? transcript(home, event, root, verified) : { messages: [], tasks: [] };
     const child = delegated ? transcript(home, event, event.conversationId) : { messages: [], tasks: [] };
     if (running.length || child.tasks.length) {
       // Explicit PostToolUse metadata wins over transcript descriptions.
@@ -161,7 +188,7 @@ export function turnContext(dir, event) {
     const previous = state.users.at(-1);
     const pending = String(previous?.at).startsWith('pending-');
     const behind = messages.length < state.users.length;
-    const users = messages.length && !behind ? messages : [...state.users];
+    const users = messages.length && !behind ? [...messages] : [...state.users];
     if (latest && users.at(-1)?.text !== latest) {
       users.push({ at: 'pending-' + users.length, text: latest });
     }
@@ -175,6 +202,7 @@ export function turnContext(dir, event) {
       state.generation += Math.max(1, users.length - state.users.length);
     }
     state.users = users;
+    if (!behind && messages.length) state.verifiedUsers = true;
     if (event.hookEventName === 'PostToolUse' && event.toolCall?.name === 'run_command') {
       const task = /(?:task[_ ]?id|command[_ ]?id)[\s\x22\x27\x60:=]+([\w.-]+(?:\/[\w.-]+)*)/i.exec(event.result ?? '');
       if (task && typeof event.toolCall.args?.CommandLine === 'string') {
@@ -187,18 +215,24 @@ export function turnContext(dir, event) {
     const taskId = args?.TaskId ?? args?.TaskID ?? args?.CommandId;
     const tasks = event.toolCall?.name === 'manage_task'
       ? (state.tasks ?? []).filter(t => t.taskId === String(taskId)) : [];
-    return { status, users, generation: state.generation, tasks, delegation: child.messages };
+    const confirmedRoots = behind ? verified : messages;
+    const confirmedQuotes = [...confirmedRoots, ...child.messages].map(row => row.text)
+      .filter(text => text.includes('<truncated '));
+    return { status, users, generation: state.generation, tasks, activity, confirmedQuotes, delegation: child.messages };
   });
   if (snapshot.status.kind === 'stop') return snapshot.status;
   const { users, generation } = snapshot;
   const withdrawals = users.slice(1).filter(row => revoked(row.text));
   const context = () => ({
     rootConversationId: root, conversationId: event.conversationId,
-    taskOrigins: snapshot.tasks, userMessageRevision: generation, rootUserMessages: users, withdrawals, projectRules: rules(event),
+    activity: snapshot.activity, confirmedQuotes: snapshot.confirmedQuotes, taskOrigins: snapshot.tasks,
+    userMessageRevision: generation, rootUserMessages: users, withdrawals, projectRules: rules(event),
     ...(delegated ? { delegationMessages: snapshot.delegation } : {}),
   });
   return {
     kind: 'continue', context, revision: generation,
+    // The original hook input must never be appended over newer user messages.
+    refresh: () => turnContext(dir, { ...event, lastUserInput: undefined }),
     finish(action) {
       return transaction(file, state => state.generation !== generation
         ? { kind: flow.next(flow.start, 'stale'), reason: 'User instructions changed during review. Request a new review.' }

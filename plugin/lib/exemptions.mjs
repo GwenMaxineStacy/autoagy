@@ -22,6 +22,13 @@ function ordinary(raw, cwd, type, roots) {
   if (full === '/' || system.test(full)) return false;
   const workspace = roots.filter(r => r !== '/' && isWithin(full, r)).sort((a,b) => a.length - b.length)[0];
   if (type === 'write' && !workspace) return false;
+  // accessSync uses real IDs. A different effective identity makes the check inconclusive.
+  if (type === 'write') {
+    const uid = process.getuid?.();
+    const gid = process.getgid?.();
+    if (uid == null || gid == null || uid !== process.geteuid?.() || gid !== process.getegid?.()) return false;
+  }
+  let writeParent;
   let part = '/';
   for (const name of full.slice(1).split('/')) {
     part = path.join(part, name);
@@ -31,9 +38,16 @@ function ordinary(raw, cwd, type, roots) {
     const stat = fs.lstatSync(part, { throwIfNoEntry: false });
     if (!stat) {
       if (type !== 'write' || container) return false;
+      // The first missing component must be creatable in its existing parent.
+      writeParent ??= path.dirname(part);
     } else if (part !== full || type === 'directory') {
       if (!stat.isDirectory()) return false;
     } else if (!stat.isFile() || stat.nlink !== 1) return false;
+  }
+  if (type === 'write') {
+    // Any access error goes to review via classify. The host still enforces the write.
+    fs.accessSync(writeParent ?? path.dirname(full), fs.constants.W_OK | fs.constants.X_OK);
+    if (!writeParent) fs.accessSync(full, fs.constants.W_OK);
   }
   return true;
 }
