@@ -1,3 +1,36 @@
+autoagy 0.3.0
+Modified by Gwen Stacy (GwenMaxineStacy) on 2026-12-31
+Copyright 2026 Gwen Stacy (GwenMaxineStacy)
+
+The modifications and the combined derivative work are distributed under
+the GNU Affero General Public License, version 3 only (AGPL-3.0-only).
+See LICENSE. This software comes without warranty.
+
+Original material from JXMss/autoagy and OpenAI Codex remains licensed
+under Apache-2.0. See LICENSES/Apache-2.0.txt and the upstream notice below.
+
+Changes to JXMss/autoagy (Apache-2.0, section 4(b))
+https://github.com/JXMss/autoagy at 4c9071fa991505c96a8b54f02b29d1dacaaaa358
+
+This version replaces the previous setup and reviewer architecture with a
+smaller native AGY plugin. It changes the manifest (plugin.json), hook
+registrations (hooks.json), agent, command checks, context handling and
+paths. It also revises installation, legacy grant recovery, tests, CI and
+documentation. The reviewer supports read-only local investigation and
+controlled read-only network requests. The plugin adds a circuit breaker
+for three consecutive policy denials and a versioned approval cache.
+
+This version adapts Guardian review behavior from OpenAI Codex
+rust-v0.180.0 (cc8ab2ea5654c15673ca3095fee461c88429a0c3).
+The two files in plugin/prompts replace the previous adaptations with
+unmodified files from codex-rs/prompts/templates/guardian. The runtime
+adapts the context and output instructions for AGY. The review modules
+and parity tests adapt assessment, retries and failure handling from
+codex-rs/ext/guardian-reviewer. The command checks and refusal messages
+also draw on Codex rust-v0.154.0.
+
+Original JXMss/autoagy NOTICE (describes the upstream version)
+-------------------------------------------------------------
 autoagy
 Codex-style auto mode for Google Antigravity.
 Copyright 2026 JXMss

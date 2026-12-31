@@ -1,22 +1,5 @@
-// Fails when the test run skipped anything.
-//
-// Skipping is right on a developer's machine — the own-sandbox tests need Linux
-// and bubblewrap, `flock` is not everywhere — and it is exactly wrong in CI,
-// which is the one place that is supposed to have all of it. A skipped
-// real-sandbox test is not a smaller version of a passing one: the command
-// inside autoagy's sandbox is the command that runs with no review at all, so
-// "the suite is green and the sandbox never started" is the failure this repo
-// has already been bitten by (docs/design.md, thirteenth round: a protection
-// that was wired in, tested, and never called — every behavioural test passed).
-//
-// The CI workflow runs the suite with the TAP reporter and hands the output
-// here. Usage:
-//
-//   node --test --test-reporter=tap test/*.test.mjs | tee tap.txt
-//   node scripts/assert-no-skips.mjs tap.txt
-//
-// Exit 0 when nothing was skipped, 1 with the list when something was.
-
+// Modified by Gwen Stacy on 2026-12-31. See NOTICE.
+// Reject empty, skipped or deferred TAP suites in CI.
 import fs from 'node:fs';
 
 const file = process.argv[2];
@@ -54,7 +37,6 @@ if (ran.length === 0) {
 if (skipped.length > 0) {
   console.error(`autoagy: ${skipped.length} test(s) skipped, ${ran.length} ran. CI is expected to run all of them:`);
   for (const s of skipped) console.error(`  - ${s.name}${s.why ? ` (${s.why})` : ''}`);
-  console.error('\nInstall what the skip needs (bubblewrap, util-linux flock) or fix the reason above.');
   console.error('If a skip is genuinely correct in CI, change this guard rather than letting it pass quietly.');
   process.exit(1);
 }

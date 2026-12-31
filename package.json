@@ -1,7 +1,8 @@
 {
+  "_comment": "Modified by Gwen Stacy on 2026-12-31. See NOTICE.",
   "name": "autoagy",
-  "version": "0.1.0",
-  "description": "Codex-style auto mode (\"Approve for me\" auto-review) for Google Antigravity, implemented as an Antigravity plugin.",
+  "version": "0.3.0",
+  "description": "PreToolUse review for Antigravity CLI using Helium Low.",
   "keywords": [
     "antigravity",
     "agy",
@@ -9,19 +10,17 @@
     "auto-review",
     "guardian",
     "permissions",
-    "sandbox",
-    "bubblewrap",
     "plugin"
   ],
-  "homepage": "https://github.com/JXMss/autoagy",
+  "homepage": "https://github.com/GwenMaxineStacy/autoagy",
   "bugs": {
-    "url": "https://github.com/JXMss/autoagy/issues"
+    "url": "https://github.com/GwenMaxineStacy/autoagy/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/JXMss/autoagy.git"
+    "url": "git+https://github.com/GwenMaxineStacy/autoagy.git"
   },
-  "author": "JXMss",
+  "author": "Gwen Stacy (derived from JXMss/autoagy)",
   "private": true,
   "type": "module",
   "engines": {
@@ -29,9 +28,10 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "validate": "agy plugin validate plugin",
+    "build": "node scripts/install.mjs --build",
+    "validate": "node scripts/install.mjs --validate",
     "install-plugin": "node scripts/install.mjs",
     "uninstall-plugin": "node scripts/install.mjs --uninstall"
   },
-  "license": "Apache-2.0"
+  "license": "AGPL-3.0-only"
 }

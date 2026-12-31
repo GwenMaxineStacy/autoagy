@@ -6,10 +6,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./bin/autoagy.mjs hook pre-tool-use",
+            "description": "Modified by Gwen Stacy on 2026-12-31. See NOTICE.",
+            "command": "/bin/sh ./bin/guard.sh",
             "timeout": 150
           }
         ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/bin/sh ./bin/guard.sh invocation",
+        "timeout": 150
       }
     ],
     "PostToolUse": [
@@ -18,17 +26,10 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./bin/autoagy.mjs hook post-tool-use",
-            "timeout": 15
+            "command": "/bin/sh ./bin/guard.sh",
+            "timeout": 150
           }
         ]
-      }
-    ],
-    "PostInvocation": [
-      {
-        "type": "command",
-        "command": "node ./bin/autoagy.mjs hook post-invocation",
-        "timeout": 15
       }
     ]
   }

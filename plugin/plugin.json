@@ -1,5 +1,5 @@
 {
   "name": "autoagy",
-  "description": "Codex-style auto mode (\"Approve for me\"): safe actions run, risky ones are judged by an automatic reviewer instead of prompting you.",
-  "version": "0.1.0"
+  "description": "Modified by Gwen Stacy on 2026-12-31. See NOTICE. Helium Low review on enabled AGY sessions. Denies rejected actions and leaves permissions to AGY.",
+  "version": "0.3.0"
 }

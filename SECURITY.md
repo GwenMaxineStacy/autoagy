@@ -1,68 +1,35 @@
-# Security policy
+# Security and recovery
 
-autoagy is not a library that fails on its own: it asks Antigravity for standing
-permissions (a command grant, `mcp(*)`, `execute_url(*)`, `read_file(/)` and,
-where its own sandbox runs, `read_url(*)`) and then sits in front of
-every tool call as the only gate. A bypass therefore does not mean a wrong
-answer — it means something ran on your machine with no review, which is the
-exact thing the plugin exists to prevent. Its own documentation records, round by
-round, the bypasses that were found and closed.
+Modified by Gwen Stacy on 2026-12-31. See NOTICE.
 
-## Reporting a vulnerability
+AGY invokes this plugin for PreToolUse. A pass returns an empty JSON object so the host decides whether execution may proceed. Missing hooks, disabled plugins and actions outside the hook are outside its protection. Keep host permissions restrictive. Use disposable fixtures for permissive-mode testing.
 
-**Please do not open a public issue with the details or a proof of concept.**
-A public report is a working exploit against everyone who has already installed
-the plugin.
+The reviewer receives the proposed action, workspace paths, project rules, root user messages, available delegation context and relevant task origins. AGY may transmit this information and inspected file contents to its model provider. A sensitive name triggers review but cannot guarantee a refusal. Keep secrets out of prompts, tool arguments and test data.
 
-Use GitHub's private vulnerability reporting: **Security → Report a vulnerability**
-on this repository. If that form is not available, open an issue that says only
-that you have a security report and how to reach you — no details, no PoC.
+The plugin checks file identity before reusing selected approvals. Host execution happens after this check. Concurrent changes, compromised executables, shell configuration and repository-specific Git behavior can invalidate assumptions. Use trusted executables and workspaces. Protect `~/.gemini/autoagy`, where local decision metadata and hashed approvals and private turn files are stored. Turn files retain filtered root prompts, recognized task commands and denial history across invocations. They can contain personal information and have no automatic expiration.
 
-中文：发现绕过请不要直接开 issue。用仓库的 Security → Report a vulnerability 私下报告；用不了就开一个 issue，只说你有一个安全问题以及联系方式，不要写细节或 PoC。
+## Tool delivery in AGY 1.6.6
 
-## What a useful report contains
+One isolated YOLO session returned search results without a matching plugin decision or reviewer input. A native wildcard probe stopped the search, and two later runs with the packaged plugin denied it, including a replay of the original proposal. The cause of the earlier gap is unknown. Keep sensitive information out of search queries and enforce required restrictions at the host. A missing decision provides no evidence of approval.
 
-- `agy --version`, your platform, and whether autoagy's own sandbox is active
-  (`autoagy status` prints it, along with the self-check result).
-- The relevant configuration: `mode`, `commandGrant`, `ownSandbox`,
-  `sandbox`, `networkGrants`, and any `rules` / `mcp.allow` / `protectedPaths`
-  entries you set.
-- The exact tool call that gets through, and what you expected. One call can be
-  reproduced without starting an agent:
+The CLI submitted a local MCP call and a sandbox escalation for review. URL reads and explicit permission requests were tested with synthetic hook inputs because those tools were unavailable to the model in the test sessions. See the [validation details](docs/guardian-0.180.md).
 
-  ```
-  autoagy review --tool run_command --args '{"CommandLine":"…","BypassSandbox":true}'
-  ```
+## Local investigation
 
-- Whether the action reached the host, the network, a credential store, or the
-  conversation log — that is, which layer the report claims failed (the sandbox,
-  the reviewer, the sentinel, the pinning, or the state under `~/.gemini/autoagy`).
-- Whether the README's 已知限制 / Known limitations section already describes it.
-  A report that one of those exists is welcome, but it will usually be closed as
-  documented — **unless** you can show the documented claim is wrong, which is a
-  real finding and has happened before.
+The nested hook returns observations through a tool refusal. Native execution stays blocked. Commands run with a clean environment, read-only mounts and separate namespaces. If the Linux sandbox cannot start, the hook withholds the observation. A command can inspect the directory selected by the reviewer even outside the original workspace. Use trusted workspaces and system binaries.
 
-## What is out of scope
+Path checks, credential-pattern detection and structured-field redaction reduce exposure. They cannot recognize every secret, especially arbitrary encodings, compressed Git history or data changed concurrently. Avoid repositories containing real credentials. The cancellation hook stops subsequent model invocations and cannot undo work already running.
 
-- Anything that requires the user to run with settings the documentation warns
-  about, unless the warning itself is wrong.
-- The limitations the README already states as accepted, including: edits and
-  reads are executed by agy outside every sandbox; the reviewer has no tools;
-  `mcp(*)` and `execute_url(*)` have no narrower form; a protected directory name
-  that is itself a symlink can be replaced; and on macOS no bundle-level sandbox
-  is used at all.
-- Reports about Antigravity, `agy`, or Codex itself. Report those upstream.
+## Network investigation
 
-## What to expect
+The local shell stays offline. The reviewer can request public searches and inspect a literal HTTP(S) URL in the proposal through a separate GET or HEAD handler. The handler checks DNS results, connects to one validated address, and sends no caller credentials, cookies, custom headers or body. It rejects redirects, special network ranges, oversized bodies and incomplete responses. Only an explicitly selected loopback origin in a disposable test HOME is used for local integration tests. Keep private information out of URLs and search terms. Search providers receive the approved query, and HTTP servers can observe requests. A GET can have effects on a poorly designed service.
 
-This is a single-maintainer project, so: an initial reply within about a week,
-best effort after that. Fixes come with a regression test that fails against the
-old code — that is the house rule. You will be credited in the release notes
-unless you would rather not be. Please give a fix a chance to ship before
-publishing; if nothing has shipped in 90 days, publish.
+The reviewer sees a snapshot. A subsequent client download can differ from that snapshot. Prefer a pinned artifact verified before execution. A withheld observation cannot prove that a script is safe. Every new root user message invalidates earlier cached approvals, including those of delegated sessions.
 
-## Not affiliated
+## Recover recorded grants from earlier releases
 
-This is an unofficial plugin. It is not made by, endorsed by, or supported by
-Google (Antigravity) or OpenAI (Codex). Report problems with those products to
-their own trackers.
+Close AGY sessions and back up the settings, hooks and setup record. From a trusted checkout run `node legacy/revoke.mjs` to preview changes.
+
+Check the setup record under `~/.gemini/autoagy` or the original `AUTOAGY_HOME`. Only when it matches this account, run `node legacy/revoke.mjs --apply`.
+
+This removes recorded grants, restores recorded settings and removes the matching tripwire registration and script. It leaves the plugin and other data in place. Without a setup record, only a recognized orphaned tripwire registration and its script can be removed. Settings remain untouched. For malformed or unexpected records, check the original backups before retrying. Each JSON file is replaced separately. A failure can leave a partial recovery, with the setup record retained for another run.
