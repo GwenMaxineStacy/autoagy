@@ -243,13 +243,27 @@ export function heliumReviewer(home, event, threshold) {
   const dirs = process.platform === 'darwin'
     ? [path.join(home, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']
     : [path.join(home, '.local/bin'), '/usr/local/bin', '/usr/bin'];
+  const homeReal = fs.realpathSync(home);
   const roots = event.workspacePaths.map((p) => fs.realpathSync(p));
   const binary = dirs.map((dir) => path.join(dir, 'agy')).find((p) => fs.existsSync(p));
   if (!binary) throw Error('AGY unavailable');
   const executable = fs.realpathSync(binary);
-  if (roots.some((root) => isWithin(executable, root))) throw Error('Workspace executable');
+  const stat = fs.statSync(executable);
+  const trustedLocalInstall = stat.isFile() &&
+    (stat.uid === process.getuid?.() || stat.uid === 0) &&
+    !(stat.mode & 0o002) &&
+    [path.join(homeReal, '.local/bin'), path.join(homeReal, '.local/share')].some((dir) => isWithin(executable, dir));
+  if (roots.some((root) => isWithin(executable, root) && !(root === homeReal && trustedLocalInstall))) {
+    throw Error('Workspace executable');
+  }
   const env = { HOME: home, PATH: dirs.join(path.delimiter), AUTOAGY_REVIEW_DEPTH: '1' };
-  const passthrough = ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', ...(process.platform === 'darwin' ? ['TMPDIR'] : [])];
+  const passthrough = [
+    'USER', 'LOGNAME', 'LANG', 'LC_ALL',
+    'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'ALL_PROXY',
+    'https_proxy', 'http_proxy', 'no_proxy', 'all_proxy',
+    'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS',
+    ...(process.platform === 'darwin' ? ['TMPDIR'] : []),
+  ];
   for (const name of passthrough) {
     if (process.env[name]) env[name] = process.env[name];
   }

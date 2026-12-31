@@ -453,6 +453,28 @@ test('a workspace must not supply the reviewer executable', async (t) => {
   assert.equal(fs.existsSync(path.join(home, 'requests')), false);
 });
 
+test('home workspace allows trusted ~/.local/bin/agy while rejecting non-.local targets and .local workspaces', async (t) => {
+  const ok = fakeHelium(t, [stream(approval)]);
+  const homeEvent = { ...ok.payload, cwd: ok.home, workspacePaths: [ok.home] };
+  assert.deepEqual(await nativeHook(homeEvent, ok.ctx), { kind: 'pass' });
+  assert.equal(ok.requests().length, 1);
+
+  const redirected = fakeHelium(t, [stream(approval)]);
+  const binary = path.join(redirected.home, '.local/bin/agy');
+  const other = path.join(redirected.home, 'Downloads');
+  fs.mkdirSync(other);
+  const moved = path.join(other, 'fake');
+  fs.renameSync(binary, moved);
+  fs.symlinkSync(moved, binary);
+  assert.equal((await nativeHook({ ...redirected.payload, cwd: redirected.home, workspacePaths: [redirected.home] }, redirected.ctx)).kind, 'deny');
+  assert.equal(fs.existsSync(path.join(redirected.home, 'requests')), false);
+
+  const localWs = fakeHelium(t, [stream(approval)]);
+  const localBin = path.join(localWs.home, '.local/bin');
+  assert.equal((await nativeHook({ ...localWs.payload, cwd: localBin, workspacePaths: [localBin] }, localWs.ctx)).kind, 'deny');
+  assert.equal(fs.existsSync(path.join(localWs.home, 'requests')), false);
+});
+
 test('published guard converts crashes, missing imports, junk, extra output and process hangs to one denial', (t) => {
   const home = temporaryHome(t);
   fs.cpSync(path.join(source, 'bin'), path.join(home, 'bin'), { recursive: true });
