@@ -52,6 +52,55 @@ test('explicit paths, workspace containment, sensitive names and aliases', t => 
   }
 });
 
+test('HOME and its ancestors cannot exempt writes, even alongside a project', t => {
+  const { scope, cwd, home } = fixture(t);
+  const write = (Path, workspacePaths) =>
+    scope('write_file', { Path, Content: 'sample' }, { cwd: home, workspacePaths });
+  for (const roots of [[home], [home + '/'], [path.dirname(home)], [home, cwd]]) {
+    for (const file of ['Library/LaunchAgents/example.plist', 'Library/Application Support/App/data',
+      'Documents/report', 'bin/tool', '.local/bin/agy', '.hidden/new']) {
+      assert.equal(write(file, roots), 'review', file);
+    }
+  }
+  assert.equal(write('work/notes', [home]), 'review');
+  assert.equal(write('work/notes', [home, cwd]), 'exempt');
+  assert.equal(write('work/new', [cwd, home]), 'exempt');
+  assert.equal(scope('read_file', { Path: 'work/notes' }, { cwd: home, workspacePaths: [home] }), 'exempt');
+  const hidden = path.join(home, '.worktrees', 'task');
+  fs.mkdirSync(hidden, { recursive: true });
+  assert.equal(write('.worktrees/task/new', [home, hidden]), 'exempt');
+  fs.symlinkSync(home, path.join(cwd, 'link'));
+  assert.equal(write('work/link/Documents/report', [home, cwd]), 'review');
+});
+
+test('hidden roots cannot exempt writes to runtime or cache directories', t => {
+  const { scope, home, cwd } = fixture(t);
+  for (const relative of ['.local/bin', '.local/share', '.local/lib', '.local/opt', '.cache',
+    'work/.cache', 'work/.hidden', '.worktrees/task']) {
+    const root = path.join(home, relative);
+    fs.mkdirSync(root, { recursive: true });
+    for (const roots of [[root], [home, root], [root + '/']]) {
+      const expected = relative === '.worktrees/task' ? 'exempt' : 'review';
+      for (const Path of ['agy', 'node', 'agy/agy', 'a']) {
+        assert.equal(scope('write_file', { Path, Content: '' }, { cwd: root, workspacePaths: roots }),
+          expected, relative + '/' + Path);
+      }
+    }
+  }
+  assert.equal(scope('write_file', { Path: 'new', Content: '' }, { workspacePaths: [home, cwd] }), 'exempt');
+});
+
+test('HOME ancestor and temporary root exclusions are independent', t => {
+  const home = '/srv/accounts/alice';
+  t.mock.method(fs, 'realpathSync', file => file);
+  t.mock.method(fs, 'lstatSync', file => file.endsWith('/out') ? undefined : { isDirectory: () => true });
+  t.mock.method(fs, 'accessSync', () => {});
+  const write = cwd => beforeReview({ hookEventName: 'PreToolUse', conversationId: 'a',
+    cwd, workspacePaths: [cwd], toolCall: { name: 'write_file', id: 't', args: { Path: 'out', Content: '' } } }, home).kind;
+  for (const root of ['/srv/accounts', '/srv', home, '/tmp']) assert.equal(write(root), 'review', root);
+  for (const root of [home + '/projects/demo', '/private/tmp/demo/work']) assert.equal(write(root), 'exempt', root);
+});
+
 test('native command subset rejects shell syntax, unsafe flags and credential reads', t => {
   const { scope, cwd } = fixture(t);
   fs.writeFileSync(path.join(cwd, '.env'), 'dummy');

@@ -72,6 +72,21 @@ test('link to a directory cannot authorize a new file', t => {
   assert.equal(route(nested), 'review');
 });
 
+test('broad write roots never qualify, but real temporary projects still do', t => {
+  // Model writable directories without creating anything under system roots.
+  t.mock.method(fs, 'accessSync', () => {});
+  t.mock.method(fs, 'lstatSync', target => target.endsWith('/new') ? undefined : { isDirectory: () => true });
+  const write = root => classify({ cwd: root, workspacePaths: [root],
+    toolCall: { name: 'write_file', args: { Path: 'new', Content: 'sample' } } }, cwd).kind;
+  for (const root of ['/', '/home', '/Users', '/tmp/', '/private', '/private/tmp', '/var',
+    '/private/var', '/private/var/folders', '/etc', '/private/etc', '/System', '/Library', '/mnt', '/media']) {
+    assert.equal(write(root), 'review', root);
+  }
+  for (const root of ['/private/tmp/autoagy-example/work', '/private/var/folders/ab/cd/T/project']) {
+    assert.equal(write(root), 'exempt', root);
+  }
+});
+
 test('unknown process identity cannot establish effective write access', t => {
   t.mock.method(fs, 'accessSync', () => {});
   t.mock.method(process, 'getuid', () => undefined);

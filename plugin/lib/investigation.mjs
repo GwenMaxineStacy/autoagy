@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { fetchText, links, requestLine, searchAllowed } from './network.mjs';
 import { readStep } from './machines.mjs';
 import { privatePath, redact } from './privacy.mjs';
-import { investigateCommand } from './sandbox.mjs';
+import { investigateCommand, safeRoot } from './sandbox.mjs';
 
 const blocked = { kind: 'reject', reason: 'Reviewer access denied. Use a local read-only inspection.' };
 const tools = new Set(['read_file', 'list_dir', 'run_command', 'search_web']);
@@ -83,11 +83,16 @@ export function inspect(event, home, env = process.env) {
   const cd = command && /^\s*cd\s+(?:--\s+)?(?:'([^']+)'|"([^"]+)"|(\/[^\s;&|]+))\s*(?:&&|;)/.exec(args.CommandLine);
   const directory = cd ? cd[1] ?? cd[2] ?? cd[3] : args.Cwd ?? env.AUTOAGY_INSPECTION_CWD;
   const file = command ? directory : args.Path ?? args.DirectoryPath;
+  const unsafeDirectory = () => record('withheld', 'Observation withheld. This directory cannot be used as a sandbox root. ' +
+    'Use read_file, list_dir or cd /absolute/subdir && ... in a project directory. No contents verified.');
   if (typeof file !== 'string' || !path.isAbsolute(file) || path.normalize(file) !== file ||
-      /[\x00-\x1f\\]/.test(file) || privatePath(file)) return withheld();
+      /[\x00-\x1f\\]/.test(file) || privatePath(file)) return command ? unsafeDirectory() : withheld();
   let result, stamp;
+  // Check components before safeRoot resolves the full path through realpath.
+  try { stamp = identity(file); }
+  catch { return command ? unsafeDirectory() : withheld(); }
+  if (command && !safeRoot(file, home)) return unsafeDirectory();
   try {
-    stamp = identity(file);
     result = command
       ? { kind: 'command', text: investigateCommand({ ...args, Cwd: file }, home) }
       : localRead(file, args, name, stamp);

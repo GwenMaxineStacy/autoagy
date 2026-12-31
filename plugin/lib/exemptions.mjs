@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { isWithin } from './paths.mjs';
 import { sensitive } from './privacy.mjs';
@@ -11,9 +12,24 @@ const system = process.platform === 'darwin'
   ? /^\/(?:etc|proc|sys|dev|boot|bin|sbin|lib\d*|usr|var|run|root|opt|snap|lost\+found|system|library|applications|volumes|cores|private\/(?:etc|var(?!\/folders(?:\/|$))))(?:\/|$)/i
   : /^\/(?:etc|proc|sys|dev|boot|bin|sbin|lib\d*|usr|var|run|root|opt|snap|lost\+found)(?:\/|$)/;
 const sensitiveStore = /(?:^|\/)(?:keyrings|Library\/(?:Keychains|Cookies))(?:\/|$)/i;
-const sensitiveParent = /^\.(?:env.*|git|ssh|aws|gcloud|azure|config|kube|gnupg|docker|agents|vscode|gemini|codex|claude|secrets?)$/i;
+const sensitiveParent = /^\.(?:env.*|git|ssh|aws|gcloud|azure|config|kube|gnupg|docker|agents|vscode|gemini|codex|claude|local|cache|secrets?)$/i;
 const metadata = new Set(['.gitignore', '.editorconfig', '.gitattributes', '.prettierignore', '.eslintignore']);
 const protectedName = name => name.startsWith('.') || config.test(name) || sensitive(name);
+
+// Exclude only the broad roots themselves. A separately declared project
+// below one of these directories must still pass the ordinary path checks.
+const broadRoots = new Set([
+  '/', '/home', '/users', '/tmp', '/var', '/etc', '/mnt', '/media',
+  '/private', '/private/tmp', '/private/var', '/private/var/folders', '/private/etc',
+  '/system', '/library', '/volumes', '/applications', '/cores',
+]);
+
+function writeRoots(roots, home) {
+  const homeReal = fs.realpathSync(home);
+  return roots.filter(root => path.isAbsolute(root) &&
+    !broadRoots.has(path.resolve(root).toLowerCase()) &&
+    !isWithin(home, root) && !isWithin(homeReal, root));
+}
 
 // Even above a workspace root check links, system paths and credential stores.
 // An ordinary hidden container such as .worktrees does not taint its contents.
@@ -35,12 +51,13 @@ function ordinary(raw, cwd, type, roots) {
   let part = '/';
   for (const name of full.slice(1).split('/')) {
     part = path.join(part, name);
-    const container = workspace && isWithin(workspace, part);
+    const inRootPath = workspace && isWithin(workspace, part);
+    const container = inRootPath && !isWithin(part, workspace);
     if (sensitive(name) || config.test(name) || sensitiveParent.test(name) ||
         (name.startsWith('.') && !container && !(type === 'read' && part === full && metadata.has(name)))) return false;
     const stat = fs.lstatSync(part, { throwIfNoEntry: false });
     if (!stat) {
-      if (type !== 'write' || container) return false;
+      if (type !== 'write' || inRootPath) return false;
       // The first missing component must be creatable in its existing parent.
       writeParent ??= path.dirname(part);
     } else if (part !== full || type === 'directory') {
@@ -145,7 +162,7 @@ function command(event) {
   return result.target ? { ...result, target: path.resolve(cwd, result.target) } : result;
 }
 
-export function classify(event) {
+export function classify(event, home = os.homedir()) {
   const { name, args } = event.toolCall;
   if (forced(event)) return review;
   if (['ask_question', 'update_steps'].includes(name)) return exempt('coordination');
@@ -164,7 +181,8 @@ export function classify(event) {
     if (fields.length !== 1) return review;
     const target = args[fields[0]];
     if (['write_file', 'edit_file', 'multi_replace_file_content', 'replace_file_content', 'sed_file'].includes(name)) {
-      if (!['Path', 'TargetFile', 'FilePath'].includes(fields[0]) || !check(target, 'write')) return review;
+      if (!['Path', 'TargetFile', 'FilePath'].includes(fields[0]) ||
+          !ordinary(target, cwd, 'write', writeRoots(event.workspacePaths, home))) return review;
       if (['multi_replace_file_content', 'replace_file_content', 'sed_file'].includes(name) &&
           Object.keys(args).some(k => /script|command|expression/i.test(k))) return review;
       return exempt('workspace-write');

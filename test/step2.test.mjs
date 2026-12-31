@@ -19,7 +19,7 @@ function fixture(t) {
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, 'project');
   fs.mkdirSync(cwd);
-  fs.mkdirSync(path.join(home, '.local/bin'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.local/bin'), { recursive: true, mode: 0o755 });
   fs.symlinkSync(process.execPath, path.join(home, '.local/bin/node'));
   const transcript = id => path.join(home, '.gemini/antigravity-cli/brain', id, '.system_generated/logs/transcript.jsonl');
   function user(text, id = 'root', source = 'USER_EXPLICIT') {

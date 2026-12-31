@@ -144,7 +144,7 @@ function fakeHelium(t, sequence) {
   const workspace = path.join(home, 'workspace');
   const bin = path.join(home, '.local', 'bin');
   fs.mkdirSync(workspace);
-  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(bin, { recursive: true, mode: 0o755 });
   // The binary is a stub in a disposable home. No real credentials or model.
   const stub = [
     "const fs = require('node:fs');",
@@ -475,6 +475,223 @@ test('home workspace allows trusted ~/.local/bin/agy while rejecting non-.local 
   assert.equal(fs.existsSync(path.join(localWs.home, 'requests')), false);
 });
 
+function linkedReviewer(t, prefix) {
+  const { home, payload } = fakeHelium(t, [stream(approval)]);
+  const entry = path.join(home, '.local/bin/agy');
+  const target = path.join(home, '.local', prefix, 'agy-cli', 'agy');
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o755 });
+  fs.renameSync(entry, target);
+  fs.symlinkSync(target, entry);
+  return { home, entry, target, payload: { ...payload, cwd: home, workspacePaths: [home] } };
+}
+
+test('HOME accepts trusted local install targets, excluding any nested workspace entry or target', t => {
+  for (const prefix of ['share', 'lib', 'opt']) {
+    const { home, entry, target, payload } = linkedReviewer(t, prefix);
+    assert.doesNotThrow(() => heliumReviewer(home, payload), prefix);
+    for (const dir of [path.dirname(entry), path.dirname(target)]) {
+      assert.throws(() => heliumReviewer(home, { ...payload, workspacePaths: [home, dir] }), /Workspace executable/);
+    }
+  }
+});
+
+test('HOME install prefixes must be directories, not the reviewer file itself', t => {
+  const { home, payload } = fakeHelium(t, [stream(approval)]);
+  const entry = path.join(home, '.local/bin/agy');
+  const target = path.join(home, '.local/share');
+  fs.renameSync(entry, target);
+  fs.symlinkSync(target, entry);
+  assert.throws(() => heliumReviewer(home, { ...payload, workspacePaths: [home] }), /Workspace executable/);
+});
+
+test('HOME rejects world-writable reviewer files and parents on both sides of a link', t => {
+  const { home, entry, target, payload } = linkedReviewer(t, 'share');
+  for (const file of [target, path.dirname(target), path.dirname(path.dirname(target)),
+    path.dirname(entry), path.join(home, '.local'), home]) {
+    const mode = fs.statSync(file).mode & 0o777;
+    fs.chmodSync(file, 0o777);
+    try { assert.throws(() => heliumReviewer(home, payload), /Workspace executable/, file); }
+    finally { fs.chmodSync(file, mode); }
+  }
+});
+
+test('HOME requires a valid user identity and trusted directory owners', t => {
+  const { home, target, payload } = linkedReviewer(t, 'share');
+  const uid = process.getuid();
+  const identity = t.mock.method(process, 'getuid', () => undefined);
+  for (const value of [undefined, NaN, -1, String(uid)]) {
+    identity.mock.mockImplementation(() => value);
+    assert.throws(() => heliumReviewer(home, payload), /Workspace executable/);
+  }
+  identity.mock.restore();
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    const stat = lstat(file, options);
+    if (file === path.dirname(target)) stat.uid = uid + 1;
+    return stat;
+  });
+  assert.throws(() => heliumReviewer(home, payload), /Workspace executable/);
+});
+
+test('local reviewer rejects external targets, intermediate escapes and hard links', t => {
+  const { home, entry, target, payload } = linkedReviewer(t, 'share');
+  const outside = temporaryHome(t);
+  const evil = path.join(outside, 'evil');
+  fs.copyFileSync(target, evil);
+  const hop = path.join(outside, 'hop/agy');
+  fs.mkdirSync(path.dirname(hop));
+  fs.symlinkSync(target, hop);
+  for (const next of [evil, hop]) {
+    fs.unlinkSync(entry);
+    fs.symlinkSync(next, entry);
+    for (const workspacePaths of [[home], [path.join(home, 'workspace')]]) {
+      assert.throws(() => heliumReviewer(home, { ...payload, workspacePaths }), /Workspace executable/);
+    }
+  }
+  fs.unlinkSync(entry);
+  fs.symlinkSync(target, entry);
+  fs.linkSync(target, path.join(home, 'hard'));
+  assert.throws(() => heliumReviewer(home, payload), /Workspace executable/);
+});
+
+test('local reviewer validates every link owner, parent, workspace and the eight-link limit', t => {
+  const { home, entry, target, payload } = linkedReviewer(t, 'share');
+  const dir = path.join(home, '.local/opt/versions');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+  fs.unlinkSync(entry);
+  fs.symlinkSync('../opt/versions/1', entry);
+  for (let i = 1; i <= 7; i++) fs.symlinkSync(i === 7 ? target : String(i + 1), path.join(dir, String(i)));
+  assert.doesNotThrow(() => heliumReviewer(home, payload));
+  const reject = () => assert.throws(() => heliumReviewer(home, payload), /Workspace executable/);
+  assert.throws(() => heliumReviewer(home, { ...payload, workspacePaths: [home, dir] }), /Workspace executable/);
+  fs.chmodSync(dir, 0o777);
+  reject();
+  fs.chmodSync(dir, 0o755);
+  const lstat = fs.lstatSync;
+  const other = t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    const st = lstat(file, ...args);
+    if (file === path.join(dir, '4')) st.uid = process.getuid() + 1;
+    return st;
+  });
+  reject();
+  other.mock.restore();
+  fs.unlinkSync(path.join(dir, '7'));
+  fs.symlinkSync('8', path.join(dir, '7'));
+  fs.symlinkSync(target, path.join(dir, '8'));
+  reject();
+  fs.unlinkSync(path.join(dir, '1'));
+  fs.symlinkSync(entry, path.join(dir, '1'));
+  reject();
+});
+
+test('local reviewer group writes need a verified Linux private group on files and directories', t => {
+  const { home, entry, target, payload } = linkedReviewer(t, 'share');
+  const uid = process.getuid(), gid = process.getgid();
+  const local = {
+    '/etc/nsswitch.conf': 'passwd: files\ngroup: files\n',
+    '/etc/passwd': 'alice:x:' + uid + ':' + gid + '::/home/alice:/bin/sh\n',
+    '/etc/group': 'alice:x:' + gid + ':alice\n',
+  };
+  const read = fs.readFileSync;
+  let files = local;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (!Object.hasOwn(local, file)) return read(file, ...args);
+    if (!files) throw Error('unreadable identity data');
+    return files[file];
+  });
+  for (const item of [target, path.dirname(entry), path.dirname(target), home]) {
+    const mode = fs.statSync(item).mode & 0o777;
+    fs.chmodSync(item, 0o775);
+    try {
+      const check = () => heliumReviewer(home, payload);
+      for (const source of ['files', 'files systemd']) {
+        files = { ...local, '/etc/nsswitch.conf': 'passwd: ' + source + '\ngroup: ' + source + '\n' };
+        if (process.platform === 'linux') assert.doesNotThrow(check);
+        else assert.throws(check, /Workspace executable/);
+      }
+      for (files of [null, { ...local, '/etc/group': 'alice:x:' + gid + ':alice,bob\n' },
+        { ...local, '/etc/nsswitch.conf': 'passwd: files sss\ngroup: files\n' }]) {
+        assert.throws(check, /Workspace executable/);
+      }
+    } finally { fs.chmodSync(item, mode); }
+  }
+});
+
+test('UPG accepts files followed by optional systemd only for passwd and group', async () => {
+  const { isLocalPrivateGroup } = await import('../plugin/lib/reviewer.mjs');
+  const check = nss => isLocalPrivateGroup({ uid: 1001, gid: 1002, nss,
+    passwd: 'alice:x:1001:1002::/home/alice:/bin/sh\n', group: 'alice:x:1002:\n' });
+  assert.equal(check('passwd: files systemd\ngroup: files systemd'), true);
+  assert.equal(check(' passwd :\tfiles  systemd # comment\ngroup: files # systemd\n'), true);
+  assert.equal(check('passwd: files\ngroup: files\tsystemd\ninitgroups: files'), true);
+  assert.equal(check('passwd: files\ngroup: files\ninitgroups: files systemd'), false);
+  for (const source of ['systemd files', 'systemd', 'files ldap', 'files sss', 'files winbind',
+    'files nis', 'files compat', 'files files', 'files systemd systemd', 'files systemd extra', 'files unknown']) {
+    assert.equal(check('passwd: ' + source + '\ngroup: files'), false, 'passwd: ' + source);
+    assert.equal(check('passwd: files\ngroup: ' + source), false, 'group: ' + source);
+  }
+});
+
+test('UPG requires unambiguous local identity and membership records', async () => {
+  const { isLocalPrivateGroup } = await import('../plugin/lib/reviewer.mjs');
+  const local = { uid: 1001, gid: 1002, nss: 'passwd: files\ngroup: files\nhosts: files dns\n',
+    passwd: 'alice:x:1001:1002::/home/alice:/bin/sh\n', group: 'alice:x:1002:\n' };
+  assert.equal(isLocalPrivateGroup(local), true);
+  for (const extra of [
+    { nss: 'passwd: files\ngroup: files ldap' }, { nss: local.nss + 'initgroups: winbind\n' },
+    { nss: local.nss + 'group: files\n' }, { nss: 'passwd: files' }, { nss: 'group: files' },
+    { passwd: local.passwd + 'bob:x:1003:1002::/home/bob:/bin/sh\n' },
+    { passwd: local.passwd + 'broken' }, { passwd: local.passwd.replace('1002', '01002') },
+    { group: local.group + 'other:x:1002:\n' }, { group: 'staff:x:1002:bob' },
+    { group: 'bad' }, { group: '' }, { gid: 1004 }, { uid: 1004 },
+  ]) assert.equal(isLocalPrivateGroup({ ...local, ...extra }), false, JSON.stringify(extra));
+});
+
+test('reviewer rejects HOME ancestors but allows a fixed system installation outside workspaces', t => {
+  const { home, entry, payload } = linkedReviewer(t, 'share');
+  for (const root of ['/', path.dirname(home)]) {
+    assert.throws(() => heliumReviewer(home, { ...payload, workspacePaths: [home, root] }), /Workspace executable/);
+  }
+  fs.unlinkSync(entry);
+  const system = process.platform === 'darwin' ? '/opt/homebrew/bin/agy' : '/usr/local/bin/agy';
+  const exists = fs.existsSync;
+  t.mock.method(fs, 'existsSync', file => file === system || exists(file));
+  const native = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, 'native', file => file === system ? file : native(file));
+  assert.doesNotThrow(() => heliumReviewer(home, payload));
+});
+
+test('canonical /Users HOME accepts its own spelling and rejects /Users, / and /tmp link hops', t => {
+  // No host /Users or /tmp paths are accessed. Model a case-preserving volume.
+  const home = '/Users/Alice';
+  const entry = home + '/.local/bin/agy';
+  const target = home + '/.local/share/agy/bin/agy';
+  const payload = { ...event, cwd: home, workspacePaths: ['/users/alice'] };
+  const canonical = file => file.replace(/^\/users\/alice(?=\/|$)/i, home);
+  t.mock.method(fs.realpathSync, 'native', canonical);
+  const uid = process.getuid();
+  const links = new Map([[entry, '/users/alice/.local/share/agy/bin/agy'], ['/tmp/hop/agy', target]]);
+  t.mock.method(fs, 'readlinkSync', file => links.get(canonical(file)));
+  t.mock.method(fs, 'lstatSync', file => {
+    const name = canonical(file);
+    const regular = name === target || name === '/tmp/evil';
+    return { uid, mode: 0o755, nlink: 1, isFile: () => regular, isSymbolicLink: () => links.has(name),
+      isDirectory: () => !regular && !links.has(name) };
+  });
+  assert.doesNotThrow(() => heliumReviewer(home, payload));
+  for (const root of ['/Users', '/']) {
+    assert.throws(() => heliumReviewer(home, { ...payload, workspacePaths: [home, root] }), /Workspace executable/);
+  }
+  for (const hop of ['/tmp/evil', '/tmp/hop/agy']) {
+    links.set(entry, hop);
+    assert.throws(() => heliumReviewer(home, payload), /Workspace executable/);
+  }
+});
+
+test('review input explains HOME inspection alternatives', () => {
+  assert.match(reviewInput(event), /# AGY execution environment[^]*\$HOME[^\n]*read_file[^\n]*list_dir[^\n]*cd \/absolute\/subdir &&/);
+});
+
 test('published guard converts crashes, missing imports, junk, extra output and process hangs to one denial', (t) => {
   const home = temporaryHome(t);
   fs.cpSync(path.join(source, 'bin'), path.join(home, 'bin'), { recursive: true });
@@ -689,7 +906,7 @@ async function exercisePackets(t, modes, threshold, timeoutSec = 5) {
   const home = temporaryHome(t);
   const bin = path.join(home, '.local/bin');
   const cwd = path.join(home, 'work');
-  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(bin, { recursive: true, mode: 0o755 });
   fs.mkdirSync(cwd);
   fs.mkdirSync(path.join(home, '.gemini/autoagy/guardian'), { recursive: true });
   fs.writeFileSync(path.join(bin, 'agy'), '#!' + process.execPath + '\n(' + multipartCLI.toString() +

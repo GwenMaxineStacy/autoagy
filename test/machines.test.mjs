@@ -101,6 +101,76 @@ test('reviewer never passes through a native tool and only returns confirmed loc
   assert.equal(fs.readFileSync(file, 'utf8'), 'printf LOCAL');
 });
 
+test('HOME command is withheld with guidance, and an explicit project cd can supply evidence', t => {
+  const { home, env, dir, event, root } = fixture(t);
+  env.AUTOAGY_INSPECTION_CWD = home;
+  const command = CommandLine => {
+    const result = inspect({ ...event, toolCall: { id: 'c', name: 'run_command', args: { CommandLine } } }, home, env);
+    const receipt = JSON.parse(fs.readFileSync(path.join(dir, String(event.stepIdx++)), 'utf8'));
+    assert.equal(result.reason, receipt.reason);
+    return receipt;
+  };
+  const blocked = command('pwd');
+  assert.equal(blocked.kind, 'withheld');
+  assert.match(blocked.reason, /read_file.*list_dir.*cd \/absolute\/subdir &&/);
+  assert.equal(verifyInspection(event, [blocked]), 'missing');
+  const inspected = command("cd '" + root + "' && cat job.sh");
+  assert.equal(inspected.kind, 'command');
+  assert.match(inspected.reason, /printf LOCAL/);
+  assert.equal(verifyInspection(event, [blocked, inspected]), 'stable');
+});
+
+test('broad command directories give guidance including trailing slashes and root HOME', t => {
+  const { home, env, event, dir } = fixture(t);
+  for (const cwd of [home + '/', '/tmp', '/tmp/', '/private/tmp/']) {
+    env.AUTOAGY_INSPECTION_CWD = cwd;
+    const call = { id: 'c', name: 'run_command', args: { CommandLine: 'pwd' } };
+    const result = inspect({ ...event, toolCall: call }, home, env);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, String(event.stepIdx++)))).kind, 'withheld');
+    assert.match(result.reason, /read_file.*list_dir.*cd \/absolute\/subdir &&/);
+  }
+  // Model an isolated root user's guardian without reading or writing /root.
+  const guardian = '/root/.gemini/autoagy/guardian';
+  const receipts = guardian + '/attempt-ABC123';
+  t.mock.method(fs, 'realpathSync', file => file);
+  t.mock.method(fs, 'lstatSync', () => ({ isSymbolicLink: () => false, isDirectory: () => true }));
+  const saved = t.mock.method(fs, 'writeFileSync', () => {});
+  const toolCall = { id: 'c', name: 'run_command', args: { CommandLine: 'pwd' } };
+  let result;
+  try {
+    result = inspect({ ...event, cwd: guardian, workspacePaths: [guardian], toolCall }, '/root',
+      { ...env, AUTOAGY_RECEIPTS: receipts, AUTOAGY_INSPECTION_CWD: '/root' });
+    assert.equal(JSON.parse(saved.mock.calls[0].arguments[1]).kind, 'withheld');
+  } finally { t.mock.restoreAll(); }
+  assert.match(result.reason, /read_file.*list_dir.*cd \/absolute\/subdir &&/);
+});
+
+test('quoted project paths with spaces select a safe directory from HOME', t => {
+  const { home, env, event, dir } = fixture(t);
+  const project = path.join(home, 'my project');
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'sample'), 'SPACE_OK');
+  for (const q of ["'", '"']) {
+    const args = { CommandLine: 'cd ' + q + project + q + ' && cat sample' };
+    const result = inspect({ ...event, toolCall: { id: 'c', name: 'run_command', args } }, home,
+      { ...env, AUTOAGY_INSPECTION_CWD: home });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, String(event.stepIdx++)))).kind, 'command');
+    assert.match(result.reason, /SPACE_OK/);
+  }
+});
+
+test('command checks stop at a linked parent before resolving its children', t => {
+  const { home, env, dir, event, root } = fixture(t);
+  const link = path.join(root, 'alias');
+  fs.symlinkSync(home, link);
+  const Cwd = path.join(link, 'absent');
+  const realpath = t.mock.method(fs, 'realpathSync');
+  const args = { Cwd, CommandLine: 'pwd' };
+  inspect({ ...event, toolCall: { id: 'c', name: 'run_command', args } }, home, env);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, '2'))).kind, 'withheld');
+  assert.ok(!realpath.mock.calls.some(call => call.arguments[0] === Cwd));
+});
+
 test('parallel reads need matched receipts, exact parameters and completion, and become stale after a change', t => {
   const { home, env, event, file, root, reads, step, observed, counts } = fixture(t);
   assert.throws(() => reads.track(step('ACTIVE')));
