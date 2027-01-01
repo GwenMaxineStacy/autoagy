@@ -1,5 +1,12 @@
 {
   "autoagy": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/bin/sh ./bin/guard.sh",
+        "timeout": 150
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "*",

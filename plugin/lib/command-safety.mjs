@@ -46,7 +46,7 @@ function literalCommands(line) {
 
 const review = Object.freeze({ kind: 'review' });
 
-// Only the forms below may reach exemption or a cache lookup. Filesystem
+// Only the forms below may reach exemption. Filesystem
 // predicates are supplied by the caller, so parsing has no I/O.
 export function classifyCommand(line, { read, directory, tree, protectedName, rgConfigured, git }) {
   const commands = literalCommands(line);
@@ -107,16 +107,5 @@ export function classifyCommand(line, { read, directory, tree, protectedName, rg
     return false;
   }
   if (commands.every(safe)) return { kind: 'exempt', rule: 'literal' };
-  if (commands.length !== 1) return review;
-  const [bin, ...rest] = commands[0].argv;
-  if (/^(uptime|nproc|arch|free)$/.test(bin) && (!rest.length || (bin === 'free' && rest.join(' ') === '-h')))
-    return { kind: 'lookup', stateless: true };
-  const flags = {
-    file: /^-[biL]+$/, strings: /^-[ad]+$/, du: /^-[shb]+$/, xxd: /^-[pg]+$/, od: /^-[bcx]+$/,
-    base64: /^-w\d+$/, sort: /^-[nru]+$/, uniq: /^-[cdu]+$/, realpath: /^-[em]+$/, readlink: /^-[ef]+$/,
-  };
-  const target = rest.pop();
-  if (!Object.hasOwn(flags, bin) || !target || target.startsWith('-') || !read(target) ||
-      !rest.every((a, i) => (a === '--' && i === rest.length - 1) || flags[bin].test(a))) return review;
-  return { kind: 'lookup', target };
+  return review;
 }

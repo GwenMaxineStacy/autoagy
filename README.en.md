@@ -15,7 +15,7 @@ Suppose the agent wants to run a local script. The reviewer can read the script 
 | Stage | What autoagy checks |
 | --- | --- |
 | Local checks | Eligible low-risk requests can skip model review. Ordinary workspace writes also require access checks on the target and its parent. Read-only targets, uncertain permissions and sensitive paths trigger review or a block. |
-| Approval cache | Only selected commands can reuse an approval. The cache binds it to the session, action, target, workspace and authorization snapshot. A new root user message invalidates earlier approvals. Each session pair holds up to 64 entries, which expire 15 minutes after initial approval. |
+| Decision cache | Every reviewed tool uses the same check. Reuse requires unchanged authority, action, target and evidence. Approval also requires proof of safe repetition. Each session pair holds up to 64 entries for 15 minutes from the initial decision. |
 | Independent review | The [reviewer](plugin/agents/autoagy-guardian.md) uses `gemini-helium-low` in `plan` mode with `--sandbox` and `request-review`. It inherits neither MCP servers nor customizations. |
 | Read-only inspection | The reviewer can inspect local scripts, deletion targets and Git state. A separate network reader can check public script URLs in the proposal. The reviewer cannot perform the proposed action. |
 | Policy source | [policy.md](plugin/prompts/policy.md) and [policy_template.md](plugin/prompts/policy_template.md) match the pinned Codex 0.180.0 Guardian files byte for byte. The [parity tests](test/guardian-parity.test.mjs) check both SHA-256 hashes. At runtime the plugin adapts the request to AGY tools and the response protocol. |
@@ -27,8 +27,9 @@ flowchart TD
   B -->|Yes| C{"Exempt from review?"}
   C -->|Yes| P["Return to AGY permission checks"]
   C -->|No| D["Read history and check authorization"]
-  D --> E{"Valid cached approval?"}
-  E -->|Yes| P
+  D --> E{"Valid cached decision?"}
+  E -->|Allow| P
+  E -->|Deny| J
   E -->|No| F["One review session with one or more ordered packets"]
   F --> G{"Valid receipts and decision?"}
   G -->|No| X["Block and report the failure"]
@@ -42,11 +43,15 @@ flowchart TD
 
 The **circuit breaker** counts policy denials only. Three consecutive denials or 10 denials in the last 50 reviews stop further tool calls in the current turn. A new user message starts a fresh turn. Timeouts, cancellations, incomplete history and service failures also block the action, but do not count as policy denials. The plugin cannot undo work already in progress.
 
+### Cross-turn reuse
+
+The [root connection](plugin/lib/connection.mjs) starts on a verified SessionStart. Independent hooks use a private Unix socket to share one review process and conversation per root. Subsequent reviews send only new context and the complete current action. The plugin sends no messages while idle. Each root can retain processes and memory even after disconnection or closure. Only offline stand-ins have exercised this path. Review the [trust boundary](SECURITY.md#trusted-session-owner) before deployment.
+
 ### How long histories reach the reviewer
 
 In isolated tests, AGY CLI 1.6.7 clipped a single input at about 192 KB. The proposed action at the end could disappear. The [transport](plugin/lib/transport.mjs) splits data at character boundaries into packets of up to 180,000 UTF-8 bytes. It does not trim history to fit a total byte limit.
 
-Short inputs take one round. Longer inputs preserve the order of the latest request, history, permissions and complete action. Earlier rounds acknowledge receipt only. The last round returns a single decision. The plugin compares each packet with the full review transcript and verifies random `BEGIN` and `END` codes in order. Missing packets or incorrect receipts block the action. All packets and retries share a 90-second review budget with at most three attempts.
+Short inputs take one round. Longer inputs preserve the order of the latest request, history, permissions and complete action. Earlier rounds acknowledge receipt only. The last round returns a single decision. The plugin compares each packet with the full review transcript and verifies random `BEGIN` and `END` codes in order. Missing packets or incorrect receipts block the action. All packets share a 90-second review budget. A failed persistent review blocks the current action. Legacy one-shot reviews allow up to three attempts.
 
 Splitting a request cannot restore history lost before it reached the plugin. The plugin checks the full transcript first. If it cannot verify the original text, it blocks the action and reports an input failure.
 
@@ -108,7 +113,7 @@ node plugin/bin/cli.mjs stats --days 7
 
 - **Coverage** depends on AGY delivering a request to the hook. AGY and Codex expose different tools, network permissions and host approval interfaces. The plugin has no fallback model.
 - **Context compaction** stays under AGY's control. Tests showed no explicit compaction event. A `checkpoint` and changes in usage cannot prove compaction. Receipts verify delivery but cannot guarantee that the model retained every detail.
-- **Data handling** includes user requests, workspace paths, project rules and inspection results. AGY may send them to the model provider. Protect `~/.gemini/autoagy/`, which also holds turn state and cached approvals. Keep secrets out of requests.
+- **Data handling** includes user requests, workspace paths, project rules and inspection results. AGY may send them to the model provider. Protect `~/.gemini/autoagy/`, which also holds turn state and cached decisions. Keep secrets out of requests.
 
 ## Development and verification
 

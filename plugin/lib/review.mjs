@@ -6,9 +6,10 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { authorizationSnapshot, canRefreshAuthorization, turnContext } from './context.mjs';
 import { decodeCall, validCallPayload, validEnvelope } from './tool-call.mjs';
-import { refreshRootInput } from './history.mjs';
+import { historyView, refreshRootInput } from './history.mjs';
 import { classify } from './exemptions.mjs';
-import { approvalCache } from './approval-cache.mjs';
+import { approvalCache, policyRevision, repeatEvidence } from './approval-cache.mjs';
+import { liveInspection } from './guardian.mjs';
 import { inspect } from './investigation.mjs';
 import { denyThreshold, heliumReviewer, MODEL, parseVerdict, retryable, retryDelay, InvalidReviewError, ReviewCancelledError, ReviewTimeoutError } from './reviewer.mjs';
 import { appendDecision, sumUsage } from './telemetry.mjs';
@@ -91,8 +92,8 @@ export function fileIdentity(event, target, decoded) {
       cacheable = false;
       chain.push(['missing']);
     } else {
-      const item = [String(stat.dev), String(stat.ino), String(stat.mode)];
-      if (!stat.isDirectory()) item.push(String(stat.ctimeNs), String(stat.size), String(stat.nlink));
+      const item = [stat.dev, stat.ino, stat.mode, stat.uid, stat.gid].map(String);
+      if (!stat.isDirectory()) item.push(String(stat.ctimeNs), String(stat.mtimeNs), String(stat.size), String(stat.nlink));
       if (chain.length === 0 ? !stat.isFile() || stat.nlink !== 1n : !stat.isDirectory()) cacheable = false;
       chain.push(item);
     }
@@ -128,7 +129,9 @@ export async function runAttempts(prompt, reviewer, options, parseAssessment) {
   const finish = extra => {
     if (!attempts.terminal(state)) throw Error('Unfinished review');
     const diagnostic = reports.at(-1)?.diagnostic;
-    return { status: state, ...extra, ...(diagnostic && { diagnostic }), observed: reports.at(-1)?.observed ?? [],
+    return { status: state, ...extra,
+      inputBytes: reports.reduce((n, r) => n + (r.inputBytes ?? 0), 0),
+      sequence: reports.at(-1)?.sequence, firstFailure: reports.find(r => r.firstFailure)?.firstFailure, ...(diagnostic && { diagnostic }), observed: reports.at(-1)?.observed ?? [],
       investigation: {
         ...Object.fromEntries(['withheld', 'url', 'search'].map(k =>
           [k, reports.reduce((n, a) => n + (a.counts[k] ?? 0), 0)]).filter(([, n]) => n)),
@@ -240,7 +243,48 @@ function dataDirectory(home) {
   return path.dirname(dir);
 }
 
-export async function nativeHook(event, { reviewer, home = os.homedir(), notify } = {}) {
+export async function nativeHook(event, options = {}) {
+  const { sessions, home = os.homedir(), lifetime } = options;
+  if (sessions && !Object.hasOwn(process.env, 'AUTOAGY_REVIEW_DEPTH')) {
+    try {
+      if (home !== sessions.home || options.reviewer) throw Error('Invalid session owner');
+      if (event?.hookEventName === 'SessionStart') {
+        dataDirectory(home);
+        if (event.rootConversationId === event.conversationId) sessions.start(event, lifetime);
+        else if (!sessions.bind(event.rootConversationId, lifetime, event.conversationId)) throw Error('Unknown root');
+        return { kind: 'pass' };
+      }
+      if (!sessions.bind(event?.rootConversationId, lifetime, event?.conversationId)) throw Error('Unknown root');
+      if (event.hookEventName === 'Stop') return { kind: 'pass' };
+      if (event.hookEventName === 'PreToolUse') {
+        const intakeResult = intake(event, home);
+        if (intakeResult.scope.kind === 'reject' || intakeResult.scope.oversized)
+          return decide(event, options);
+        // Register the user revision at enqueue time. A waiting call must
+        // never reintroduce its old lastUserInput after another turn starts.
+        const original = intakeResult.event;
+        const queued = turnContext(dataDirectory(home), original, intakeResult.decoded, !!options.connection);
+        if (queued.kind === 'stop') return { kind: 'deny', reason: queued.reason };
+        return await sessions.run(original, lifetime, live => {
+          if (options.connection) {
+            const { active, generation } = live;
+            live = { ...live, generation: [generation, options.connection.epoch],
+              active: () => options.connection.current() && active() };
+            if (!live.active()) throw Error('Disconnected call');
+          }
+          if (!isDeepStrictEqual(original, event)) throw Error('Changed call');
+          const latest = queued.refresh();
+          if (latest.kind !== 'continue' || latest.revision !== queued.revision)
+            return { kind: 'deny', reason: latest.reason ?? 'User instructions changed during review.' };
+          return decide(event, options, live, latest);
+        });
+      }
+    } catch { return { kind: 'deny', reason: 'Guardian session unavailable.' }; }
+  }
+  return decide(event, options);
+}
+
+async function decide(event, { reviewer, home = os.homedir(), notify, effects }, live, queuedTurn) {
   if (['PreInvocation', 'PostToolUse'].includes(event?.hookEventName)) {
     if (Object.hasOwn(process.env, 'AUTOAGY_REVIEW_DEPTH')) return { kind: 'pass' };
     if (event.hookEventName === 'PostToolUse' && !validCallPayload(event.toolCall)) {
@@ -257,7 +301,8 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
   }
   let turn, context, authorization, decoded;
   let state = hook.start;
-  let dir, reason, backend, rule, cache;
+  let dir, reason, backend, rule, cache, cacheHit = false;
+  let cacheSequence;
   let result = { attempts: 0, latencyMs: 0 };
   try {
     const original = event;
@@ -272,20 +317,18 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
     }
     if (!['reject', 'inspect'].includes(scope.kind) && !scope.oversized) {
       dir = dataDirectory(home);
-      turn = turnContext(dir, event, decoded);
+      turn = queuedTurn ?? turnContext(dir, event, decoded);
       if (turn.kind === 'stop') return { kind: 'deny', reason: turn.reason };
-      if (['lookup', 'review'].includes(scope.kind)) {
+      if (scope.kind === 'review') {
         context = turn.context();
         authorization = authorizationSnapshot(context, event);
-      }
-      if (scope.kind === 'lookup') {
-        scope = { ...scope, revision: [authorization, process.env.AUTOAGY_DENY_THRESHOLD_BASIS_POINTS] };
+        scope = { ...scope, kind: 'lookup', revision: [authorization, policyRevision(), live?.generation] };
       }
     }
     state = hook.next(state, scope.kind);
     reason = scope.reason;
     if (state === 'inspecting') {
-      const step = await inspect(event, home, process.env, decoded);
+      const step = await inspect(event, home, liveInspection(event, home, process.env), decoded);
       state = hook.next(state, step.kind);
       reason = step.reason;
     } else if (state === 'exempted') {
@@ -297,37 +340,46 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
         result.failureStage = 'input:budget';
         throw Error('Event exceeds review budget');
       }
-      let identity = fileIdentity(event, scope.target, decoded);
+      const snapshot = () => ({
+        identity: fileIdentity(event, undefined, decoded),
+        proof: repeatEvidence(event, decoded, effects, fileIdentity),
+      });
+      let binding = snapshot();
       // A fresh mandatory review retires only the matching action approval,
       // even when the new review fails or denies the action.
-      cache = approvalCache(dir, event, scope, identity, decoded);
+      cache = approvalCache(dir, event, scope, binding.proof, fileIdentity);
       const current = () => {
         const next = turn.refresh();
-        return next.kind === 'continue' && authorization === authorizationSnapshot(next.context(), event);
+        return (!live || live.active()) && next.kind === 'continue' &&
+          scope.revision[1] === policyRevision() && authorization === authorizationSnapshot(next.context(), event);
       };
       const entry = cache.lookup();
+      cacheSequence = entry.sequence;
       if (state === 'looking_up') {
         state = hook.next(state, entry.kind);
         if (state === 'validating') {
-          const latest = fileIdentity(event, scope.target, decoded);
+          historyView({ ...event, reviewContext: context });
+          const latest = snapshot();
           if (!unchangedCall() || !current()) {
             cache.discard();
             result.failureStage = 'authorization';
             state = hook.next(state, 'error');
           } else {
-            state = hook.next(state, isDeepStrictEqual(identity, latest) ? 'stable' : 'changed');
+            cacheHit = isDeepStrictEqual(binding, latest) && entry.current();
+            state = hook.next(state, !cacheHit ? 'changed' : entry.outcome === 'deny' ? 'refusal' : 'stable');
+            if (cacheHit && entry.outcome === 'deny') reason = 'Guardian previously denied this unchanged action under the current authorization.';
           }
           if (state === 'reviewing') {
             cache.discard();
-            cache = approvalCache(dir, event, scope, latest, decoded);
-            identity = latest;
+            cache = approvalCache(dir, event, scope, latest.proof, fileIdentity);
+            binding = latest;
           }
         }
       }
       if (state === 'reviewing') {
         let request = { ...event, reviewContext: context };
         const threshold = denyThreshold();
-        backend = reviewer ?? heliumReviewer(home, request, threshold, decoded);
+        backend = reviewer ?? live?.backend(request, threshold, decoded) ?? heliumReviewer(home, request, threshold, decoded);
         const refresh = () => {
           const next = turn.refresh();
           if (next.kind !== 'continue') throw Error('Stopped turn');
@@ -342,19 +394,23 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
             if (event.rootConversationId === event.conversationId) {
               refreshRootInput(request);
             }
-            backend = reviewer ?? heliumReviewer(home, request, threshold, decoded);
+            backend = reviewer ?? live?.backend(request, threshold, decoded) ?? heliumReviewer(home, request, threshold, decoded);
           }
           return { prompt: request, reviewer: backend };
         };
-        result = await runAttempts(request, backend, { ...budget, current, refresh }, raw => parseVerdict(raw, threshold));
+        result = await runAttempts(request, backend, { ...budget, current, refresh, ...(live && { maxAttempts: 1 }) }, raw => parseVerdict(raw, threshold));
+        if (result.status === 'denied' && (!unchangedCall() || !current() || !isDeepStrictEqual(snapshot(), binding))) {
+          result.status = 'failed';
+          result.failureStage = 'authorization';
+        }
         state = hook.next(state, result.status);
         reason = result.assessment?.rationale;
-        if (state !== 'checking') cache.discard();
+        if (state !== 'checking' && state !== 'denied') cache.discard();
         if (state === 'checking') {
           // A model decision alone never grants execution. Recheck the action
           // after inspecting evidence, before consuming an approval.
           const verified = backend.verify(result.observed);
-          const stable = unchangedCall() && isDeepStrictEqual(fileIdentity(event, scope.target, decoded), identity);
+          const stable = unchangedCall() && isDeepStrictEqual(snapshot(), binding);
           const check = stable ? verified : 'changed';
           if (check === 'stable' && !current()) {
             cache.discard();
@@ -384,11 +440,18 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
       : outcome(state, reason);
   let turnStop;
   const exemptLaunch = state === 'exempted' && decoded.op === 'command';
-  if (turn && (exemptLaunch || state === 'cached' || result.attempts)) {
+  if (live && (cacheHit || state === 'approved') && !live.active()) {
+    cache?.discard();
+    return { kind: 'deny', reason: 'Guardian connection interrupted.' };
+  }
+  if (turn && (exemptLaunch || cacheHit || result.attempts)) {
     try {
       const status = turn.finish(exemptLaunch ? 'observe' : state === 'denied' ? 'denial' : 'nonDenial',
         exemptLaunch || state === 'cached' || state === 'approved');
-      if (status.kind === 'continue' && state === 'approved' && result.attempts === 1) cache.save();
+      if (status.kind === 'continue' && ['approved','denied'].includes(state) &&
+          result.attempts === 1 && !result.cleanupFailures && !result.firstFailure) {
+        cache.save(result.assessment.outcome, result.observed, result.sequence, result.assessment.reuse);
+      }
       if (status.kind !== 'continue') {
         if (status.kind === 'stale') result.failureStage ??= 'authorization';
         if (status.kind === 'stop' && state === 'denied' && status.newlyStopped && status.consecutiveDenials >= 3) {
@@ -399,13 +462,15 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
       }
     } catch { cache?.discard(); return { kind: 'deny', reason: fail }; }
   }
+  if (cacheHit) live?.remember(output.kind === 'pass' ? 'allow' : 'deny', cacheSequence);
   if (dir) {
     const { attempts, latencyMs, usage, usageCounts, assessment } = result;
     appendDecision(dir, {
       conversation: event.conversationId, step: event.stepIdx, tool: event.toolCall.name, action: decoded?.kind, category: 'guardian-0180',
       verdict: output.kind === 'pass' ? 'pass_through' : 'deny',
-      route: state === 'cached' ? 'cache' : state === 'exempted' ? 'exempt' : 'review',
-      rule, attempts, review: ['cached', 'exempted'].includes(state) ? undefined : {
+      route: cacheHit ? 'cache' : state === 'exempted' ? 'exempt' : 'review',
+      inputBytes: result.inputBytes ?? 0, sequence: result.sequence, firstFailure: result.firstFailure,
+      rule, attempts, review: cacheHit || state === 'exempted' ? undefined : {
         backend: 'agy', model: MODEL, status: state, attempts, latencyMs, usage, usageCounts,
         failureStage: result.failureStage, diagnostic: result.diagnostic,
         investigation: result.investigation, cleanupFailures: result.cleanupFailures, risk: assessment?.risk_level, authorization: assessment?.user_authorization,

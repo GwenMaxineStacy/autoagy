@@ -45,7 +45,7 @@ export const flow = machine('load', {
 export const hook = machine('received', {
   received: { reject: 'blocked', exempt: 'exempted', lookup: 'looking_up', inspect: 'inspecting', review: 'reviewing', error: 'failed' },
   looking_up: { hit: 'validating', miss: 'reviewing', error: 'failed' },
-  validating: { stable: 'cached', changed: 'reviewing', error: 'failed' },
+  validating: { stable: 'cached', refusal: 'denied', changed: 'reviewing', error: 'failed' },
   inspecting: { search: 'searching', report: 'reported', reject: 'blocked', error: 'failed' },
   reviewing: { cancelled: 'cancelled', approved: 'checking', denied: 'denied', timed_out: 'timed_out', failed: 'failed', error: 'failed' },
   checking: { stable: 'approved', missing: 'missing_evidence', changed: 'target_changed', error: 'failed' },
