@@ -58,7 +58,7 @@ function checkFields(json, scored) {
       if (!rest.startsWith(':')) continue;
       const key = JSON.parse(token);
       if (!fields.has(key)) continue;
-      if (seen.has(key)) malformed();
+      if (seen.has(key)) throw Object.assign(new InvalidReviewError('Duplicate assessment field'), { stage: 'assessment' });
       seen.add(key);
       if (scored && key === 'p_deny' && !/^:\s*\d+\s*[,}]/.test(rest)) malformed();
     }
@@ -99,9 +99,10 @@ export function parseAssessment(text, threshold) {
   return { risk_level, user_authorization, outcome, rationale };
 }
 
-// Transport failures have no stable typed cause in AGY stream-json.
+// Transport failures have no stable typed cause in AGY stream-json,
+// except verified receipt copy mismatches which can retry with fresh nonces.
 export function retryable(error) {
-  return error?.kind === 'Parse' || error?.kind === 'StaleAuthorization';
+  return error?.kind === 'Parse' || error?.kind === 'StaleAuthorization' || error?.kind === 'Receipt';
 }
 
 export function retryDelay(attempt, random = Math.random()) {
@@ -184,8 +185,12 @@ export function reviewInput(event, threshold) {
 function validateInit(init) {
   // 1.6.6 reports the global registry even for a restricted agent.
   if (init.model !== MODEL || init.agent !== AGENT || init.permission_mode !== 'request-review' ||
-      !Array.isArray(init.tools) || !init.tools.every(t => typeof t === 'string')) throw Error();
+      !Array.isArray(init.tools) || !init.tools.every(t => typeof t === 'string')) {
+    throw Object.assign(Error('Invalid init'), { stage: 'transport:init' });
+  }
 }
+
+const maxErrorSteps = 64;
 
 function validateFinal(events, offset, dir, observed, counts) {
   let state = session.start;
@@ -193,7 +198,9 @@ function validateFinal(events, offset, dir, observed, counts) {
     let id, reads;
     const frames = new Map();
     const indexes = new Set();
+    const errorSteps = new Set();
     let lastFrame = -1;
+    let lastResponse = -1;
     const pending = () => [...frames.values()].some(item => !frame.terminal(item.state));
     for (const event of events) {
       if (event.event === 'init') {
@@ -204,7 +211,7 @@ function validateFinal(events, offset, dir, observed, counts) {
         const step = event.step_update;
         if (step.conversation_id !== id || step.subagent_info || !Number.isSafeInteger(step.step_index) ||
             step.step_index < 0) throw Error();
-        if (!['user_input', 'agent_response', 'checkpoint', 'tool'].includes(step.step_type)) throw Error();
+        if (!['user_input', 'agent_response', 'checkpoint', 'error_message', 'tool'].includes(step.step_type)) throw Error();
         state = session.next(state, step.step_type);
         const index = step.step_index;
         indexes.add(index);
@@ -217,21 +224,37 @@ function validateFinal(events, offset, dir, observed, counts) {
           if ((!prev && pending()) || step.tool_name || step.tool_info || (prev && prev.type !== step.step_type) ||
               (step.step_type === 'user_input') !== (index === offset)) throw Error();
           reads.beforeResponse(index);
+          if (step.step_type === 'agent_response') lastResponse = Math.max(lastResponse, index);
+          if (step.step_type === 'error_message') errorSteps.add(index);
           lastFrame = index;
           frames.set(index, { type: step.step_type, state: frame.next(prev?.state ?? frame.start, step.state) });
         }
       } else if (event.event === 'result') {
         state = session.next(state, 'result');
         reads.complete();
-        if (pending() || lastFrame !== offset + indexes.size - 1) throw Error();
+        if (pending()) throw Error();
+        for (const idx of indexes) {
+          if (idx < offset || idx > lastFrame) throw Error();
+        }
+        const gapCount = (lastFrame - offset + 1) - indexes.size;
+        if (gapCount < 0 || gapCount > maxErrorSteps) throw Error();
+        for (let k = offset; k <= lastFrame; k++) {
+          if (!indexes.has(k)) errorSteps.add(k);
+        }
+        if (errorSteps.size > maxErrorSteps) throw Error();
+        for (const k of errorSteps) {
+          if (k <= offset || k >= lastResponse) throw Error();
+        }
         if (event.result.conversation_id !== id) throw Error();
       } else throw Error();
     }
     if (!session.terminal(state)) throw Error();
+    return errorSteps;
   } catch (error) {
     if (error instanceof InvalidReviewError) throw error;
+    const stage = error?.stage === 'transport:investigation' ? 'transport:investigation' : 'transport:session';
     // Only log our own state, never raw AGY errors or content.
-    throw Object.assign(new InvalidReviewError('Unverified AGY session'), { stage: state });
+    throw Object.assign(new InvalidReviewError('Unverified AGY session'), { stage });
   }
 }
 
@@ -409,13 +432,22 @@ export function heliumReviewer(home, event, threshold) {
           return plan.verify(run, home, {
             onUsage, validateInit,
             validateFinal: (events, offset) => validateFinal(events, offset, dir, attempt.observed, attempt.counts),
+            validateResponse: result => parseVerdict(result, threshold),
           }).result;
         } catch (error) {
           if (run.error?.code === 'ETIMEDOUT') throw new ReviewTimeoutError();
           if (run.signal === 'SIGINT') throw terminalFailure('INTERRUPTED');
           if (error.terminal) throw terminalFailure(error.terminal);
           if (error.kind === 'Parse') malformed();
-          throw Object.assign(new InvalidReviewError('Incomplete review input'), { stage: 'transport' });
+          if (error.stage === 'assessment') {
+            throw Object.assign(new InvalidReviewError('Invalid Guardian assessment'), { stage: 'assessment' });
+          }
+          const stage = typeof error?.stage === 'string' && error.stage.startsWith('transport:')
+            ? error.stage : 'transport:stream';
+          if (error?.kind === 'Receipt' && stage === 'transport:receipt') {
+            throw Object.assign(new Error('Incomplete review input'), { kind: 'Receipt', stage });
+          }
+          throw Object.assign(new InvalidReviewError('Incomplete review input'), { stage });
         }
       } finally {
         try { cleanup(dir); }

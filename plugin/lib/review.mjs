@@ -10,10 +10,31 @@ import { approvalCache } from './approval-cache.mjs';
 import { inspect } from './investigation.mjs';
 import { denyThreshold, heliumReviewer, MODEL, parseVerdict, retryable, retryDelay, InvalidReviewError, ReviewCancelledError, ReviewTimeoutError } from './reviewer.mjs';
 import { appendDecision, sumUsage } from './telemetry.mjs';
+import { sendDiscordAlert } from './notify.mjs';
 import { hook, attempts } from './machines.mjs';
 
 const deny = reason => ({ kind: 'reject', reason: rejectionMessage(reason) });
 const files = new Set(['read_file', 'write_file', 'edit_file']);
+const pathLikeKey = /path|folder|directory|root|files?$/i;
+
+function validEditItem(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const proto = Object.getPrototypeOf(item);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const keys = Object.keys(item);
+  return keys.length === 2 &&
+    typeof item.Target === 'string' && typeof item.Replacement === 'string';
+}
+
+function validEditFile(args) {
+  const hasSingle = args.Target !== undefined || args.Replacement !== undefined;
+  const hasEdits = args.Edits !== undefined;
+  if (hasSingle === hasEdits) return false;
+  if (hasSingle) return typeof args.Target === 'string' && typeof args.Replacement === 'string';
+  if (!Array.isArray(args.Edits) || args.Edits.length === 0) return false;
+  if (Object.keys(args).some(key => key !== 'Path' && pathLikeKey.test(key))) return false;
+  return args.Edits.every(validEditItem);
+}
 
 // Bound traversal before sorting, hashing or serializing untrusted input.
 function withinBudget(event) {
@@ -57,7 +78,7 @@ export function beforeReview(event, home) {
     if (typeof args.Path !== 'string' || !args.Path.trim() || args.Path.includes('\0') ||
         (!path.isAbsolute(args.Path) && !path.isAbsolute(event.cwd ?? '')) ||
         (name === 'write_file' && typeof args.Content !== 'string') ||
-        (name === 'edit_file' && (typeof args.Target !== 'string' || typeof args.Replacement !== 'string'))) {
+        (name === 'edit_file' && !validEditFile(args))) {
       return deny('Incomplete file operation.');
     }
   }
@@ -111,6 +132,7 @@ export async function runAttempts(prompt, reviewer, options, parseAssessment) {
   // can supply evidence. Usage and cleanup failures span all attempts.
   const reports = [];
   let count = 0;
+  let receiptFailures = 0;
   let state = attempts.start;
   const move = event => { state = attempts.next(state, event); };
   const finish = extra => {
@@ -123,6 +145,7 @@ export async function runAttempts(prompt, reviewer, options, parseAssessment) {
         command: reports.reduce((n, a) => n + (a.counts.command ?? 0), 0),
         metadata: reports.reduce((n, a) => n + a.counts.metadata, 0),
       },
+      ...(receiptFailures ? { receiptFailures } : {}),
       cleanupFailures: reports.filter(a => a.cleanupFailed).length, attempts: count, latencyMs: Math.round(performance.now() - started), ...sumUsage(reports) };
   };
   while (state === 'ready') {
@@ -158,11 +181,17 @@ export async function runAttempts(prompt, reviewer, options, parseAssessment) {
         move('cancel');
         return finish({ failureStage: error.stage });
       }
+      if (error?.kind === 'Receipt' && error?.stage === 'transport:receipt') {
+        receiptFailures++;
+      }
       const stale = error?.kind === 'StaleAuthorization';
-      if (remaining() <= 0 || count === maxAttempts || error instanceof InvalidReviewError || !retryable(error)) {
-        move(remaining() <= 0 || error instanceof ReviewTimeoutError ? 'expire' : 'fail');
+      const timedOut = remaining() <= 0 || error instanceof ReviewTimeoutError;
+      if (timedOut || count === maxAttempts || error instanceof InvalidReviewError || !retryable(error)) {
+        move(timedOut ? 'expire' : 'fail');
         const failureStage = error?.code === 'INCOMPLETE_HISTORY' ? 'history'
-          : stale ? 'authorization' : error instanceof InvalidReviewError ? error.stage ?? 'assessment' : undefined;
+          : stale ? 'authorization'
+          : error instanceof InvalidReviewError ? error.stage ?? 'assessment'
+          : (!timedOut && error?.stage === 'transport:receipt' ? error.stage : undefined);
         return finish({ error: error?.message ?? String(error), ...(failureStage ? { failureStage } : {}) });
       }
       move('retry');
@@ -219,7 +248,7 @@ function dataDirectory(home) {
   return path.dirname(dir);
 }
 
-export async function nativeHook(event, { reviewer, home = os.homedir() } = {}) {
+export async function nativeHook(event, { reviewer, home = os.homedir(), notify } = {}) {
   if (['PreInvocation', 'PostToolUse'].includes(event?.hookEventName)) {
     if (Object.hasOwn(process.env, 'AUTOAGY_REVIEW_DEPTH')) return { kind: 'pass' };
     try {
@@ -334,15 +363,19 @@ export async function nativeHook(event, { reviewer, home = os.homedir() } = {}) 
   }
   let output = result.failureStage === 'authorization'
     ? { kind: 'deny', reason: 'User instructions changed during review. Request a new review.' }
-    : ['history', 'transport'].includes(result.failureStage)
+    : result.failureStage === 'history' || result.failureStage === 'transport' || result.failureStage?.startsWith('transport:')
       ? { kind: 'deny', reason: 'Incomplete review input (' + result.failureStage + '). No policy decision was made.' }
       : outcome(state, reason);
+  let turnStop;
   if (turn && (state === 'cached' || result.attempts)) {
     try {
       const status = turn.finish(state === 'denied' ? 'denial' : 'nonDenial');
       if (status.kind === 'continue' && state === 'approved' && result.attempts === 1) cache.save();
       if (status.kind !== 'continue') {
         if (status.kind === 'stale') result.failureStage ??= 'authorization';
+        if (status.kind === 'stop' && state === 'denied' && status.newlyStopped && status.consecutiveDenials >= 3) {
+          turnStop = status;
+        }
         cache?.discard();
         output = { kind: 'deny', reason: state === 'denied' ? output.reason + '\n' + status.reason : status.reason };
       }
@@ -359,6 +392,25 @@ export async function nativeHook(event, { reviewer, home = os.homedir() } = {}) 
         failureStage: result.failureStage, investigation: result.investigation, cleanupFailures: result.cleanupFailures, risk: assessment?.risk_level, authorization: assessment?.user_authorization,
       },
     });
+  }
+  if (state === 'failed' && result.failureStage === 'transport:receipt' && result.receiptFailures >= 3) {
+    await sendDiscordAlert({
+      type: 'receipt_retry_exhausted',
+      tool: event.toolCall?.name,
+      conversationId: event.conversationId,
+      attempts: result.attempts,
+      receiptFailures: result.receiptFailures,
+      failureStage: result.failureStage,
+    }, { home, ...notify });
+  } else if (turnStop) {
+    await sendDiscordAlert({
+      type: 'consecutive_denials_stop',
+      tool: event.toolCall?.name,
+      conversationId: event.conversationId,
+      consecutiveDenials: turnStop.consecutiveDenials,
+      risk: result.assessment?.risk_level,
+      authorization: result.assessment?.user_authorization,
+    }, { home, ...notify });
   }
   return output;
 }

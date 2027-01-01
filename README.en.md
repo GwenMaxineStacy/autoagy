@@ -4,7 +4,7 @@ Before AGY CLI calls a tool, autoagy uses an independent, read-only reviewer to 
 
 [简体中文](README.md) · **English** · [Review rules and evidence in Chinese](docs/guardian-0.180.md) · [Security and recovery](SECURITY.md)
 
-`0.3.0` · `Linux x86-64` · `Node.js >= 20` · `Tested on AGY CLI 1.6.7` · `Codex 0.180.0 policy parity` · [AGPL-3.0-only](LICENSE)
+`0.3.1` · `Linux x86-64` · `Node.js >= 20` · `Tested on AGY CLI 1.6.7` · `Codex 0.180.0 policy parity` · [AGPL-3.0-only](LICENSE)
 
 ## How a tool request gets reviewed
 

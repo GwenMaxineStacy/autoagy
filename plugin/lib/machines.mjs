@@ -62,9 +62,9 @@ export const attempts = machine('ready', {
 export const session = machine('start', {
   start: { init: 'waiting' },
   waiting: { user_input: 'prompted' },
-  prompted: { agent_response: 'answering', checkpoint: 'prompted' },
-  answering: { agent_response: 'answering', checkpoint: 'answering', tool: 'investigating', result: 'complete' },
-  investigating: { tool: 'investigating', agent_response: 'answering', checkpoint: 'investigating' },
+  prompted: { agent_response: 'answering', checkpoint: 'prompted', error_message: 'prompted' },
+  answering: { agent_response: 'answering', checkpoint: 'answering', error_message: 'prompted', tool: 'investigating', result: 'complete' },
+  investigating: { tool: 'investigating', agent_response: 'answering', checkpoint: 'investigating', error_message: 'investigating' },
   complete: {},
 }, ['complete']);
 
