@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { nativeHook, fileIdentity } from '../plugin/lib/review.mjs';
+import { parseVerdict } from '../plugin/lib/reviewer.mjs';
 import { readAllDecisions } from '../plugin/lib/telemetry.mjs';
 
 function fixture(t) {
@@ -20,7 +21,11 @@ function fixture(t) {
   } };
   const run = (extra, CommandLine = 'file notes') => nativeHook({ cwd, workspacePaths: [cwd],
     hookEventName: 'PreToolUse', conversationId: 'a', rootConversationId: 'a', lastUserInput: 'inspect',
-    stepIdx: ++step, toolCall: { id: String(step), name: 'run_command', args: { CommandLine } }, ...extra }, { home, reviewer });
+    stepIdx: ++step, toolCall: { id: String(step), name: 'run_command', args: { CommandLine } }, ...extra }, { home, reviewer, effects(event) {
+      const line = event.toolCall.args.CommandLine;
+      if (!line) return;
+      return { effect: 'read', version: 'fixture-v1', targets: line.includes('notes') ? [file] : [] };
+    } });
   const dir = path.join(home, '.gemini/autoagy');
   return { run, file, reviewer, calls: () => calls, rows: () => readAllDecisions(dir), dir };
 }
@@ -55,7 +60,7 @@ test('unstable, denied and malformed records cannot create reusable approvals', 
   fs.writeFileSync(file, 'changed');
   assert.equal((await run()).kind, 'deny');
   assert.equal((await run()).kind, 'deny');
-  assert.equal(fs.existsSync(record), false);
+  assert.equal(JSON.parse(fs.readFileSync(record)).entries[0].outcome, 'deny');
 });
 
 test('replay and mandatory re-review retire the last session approval', async t => {
@@ -182,11 +187,11 @@ for (const outcome of ['allow', 'deny']) {
       assert.equal(rows().at(-1).route, 'cache');
       assert.equal(seen.length, 1);
     } else {
-      assert.deepEqual(fs.readdirSync(folder), []);
+      assert.equal(entries()[0].outcome, 'deny');
       assert.equal((await run()).kind, 'deny');
-      assert.equal(rows().at(-1).route, 'review');
-      assert.deepEqual(seen, [[], []]);
-      assert.deepEqual(fs.readdirSync(folder), []);
+      assert.equal(rows().at(-1).route, 'cache');
+      assert.deepEqual(seen, [[]]);
+      assert.equal(entries()[0].outcome, 'deny');
     }
   });
 }
@@ -261,4 +266,116 @@ test('reap abandoned preparation directories and distinguish a reused PID from a
   assert.ok(!fs.existsSync(prep));
   assert.ok(!fs.existsSync(lock));
   assert.equal(rows().at(-1).route, 'cache');
+});
+
+test('all review paths require independent repeat proof, including non-command tools', async t => {
+  const { dir, file, reviewer, rows } = fixture(t);
+  const home = path.dirname(path.dirname(dir));
+  const cwd = path.dirname(file);
+  const target = path.join(cwd, '.review');
+  fs.writeFileSync(target, 'example');
+  let step = 0;
+  async function call(name, args, proof, changes) {
+    const result = await nativeHook({ hookEventName: 'PreToolUse', cwd, workspacePaths: [cwd],
+      rootConversationId: 'root', conversationId: 'root', lastUserInput: 'inspect', stepIdx: ++step,
+      toolCall: { id: 'call-' + step, name, args }, ...changes }, { home, reviewer, effects: proof && (() => proof) });
+    assert.equal(result.kind, 'pass', name + ' ' + result.reason);
+    return rows().at(-1).route;
+  }
+  for (const [name, args] of [
+    ['run_command', { CommandLine: 'new-tool --inspect' }],
+    ['mcp_other_read', { input: { raw: [1,2] }, effect: 'read' }],
+    ['call_mcp_tool', { ServerName: 'server', ToolName: 'read', Arguments: { k: 'v' } }],
+    ['read_url_content', { Url: 'https://example.invalid/read' }],
+    ['send_command_input', { TaskId: 'root/task-1', Input: 'yes' }],
+    ['write_file', { Path: target, Content: 'example' }],
+    ['ask_permission', { Path: target }],
+    ['unknown_tool', { repeatable: true }],
+  ]) {
+    const version = 'host-snapshot-1';
+    const proof = { version, effect: 'idempotent', targets: [target], replayKey: 'single-delivery' };
+    for (const invalid of [undefined, undefined, { ...proof, replayKey: '' }])
+      assert.equal(await call(name, args, invalid), 'review', name);
+    assert.equal(await call(name, args, proof), 'review', name);
+    assert.equal(await call(name, args, proof), 'cache', name);
+    assert.equal(await call(name, args, proof, { conversationId: 'other' }), 'review', name);
+    assert.equal(await call(name, args, { ...proof, version: 'host-snapshot-2' }), 'review', name);
+    assert.equal(await call(name, args, proof), 'review', name);
+    assert.equal(await call(name, args, { ...proof, replayKey: 'another' }), 'review', name);
+    assert.equal(await call(name, args, proof, { forceReview: true }), 'review', name);
+    assert.equal(await call(name, args, proof), 'review', name);
+    fs.appendFileSync(target, 'x');
+    assert.equal(await call(name, args, proof), 'review', name);
+  }
+});
+
+test('cached policy refusals stop the turn and a new grant invalidates them', async t => {
+  const { run, reviewer, rows } = fixture(t);
+  reviewer.review = async () => ({ response: '{"outcome":"deny","rationale":"policy"}' });
+  for (let n = 0; n < 3; ++n) assert.equal((await run()).kind, 'deny');
+  assert.deepEqual(rows().map(r => r.route), ['review','cache','cache']);
+  assert.match((await run({}, 'pwd')).reason, /stopped this turn/);
+  reviewer.review = async () => ({ response: '{"outcome":"allow"}' });
+  assert.equal((await run({ lastUserInput: 'new grant' })).kind, 'pass');
+  assert.equal(rows().at(-1).route, 'review');
+});
+
+test('uncovered inspection or technical failure cannot yield reusable decisions', async t => {
+  const { run, reviewer, rows } = fixture(t);
+  const allow = reviewer.review;
+  reviewer.review = async (_, { attempt }) => {
+    attempt.observed.push({ kind: 'search' });
+    return allow();
+  };
+  await run();
+  await run();
+  reviewer.review = async () => { throw Error('transport'); };
+  assert.equal((await run()).kind, 'deny');
+  reviewer.review = allow;
+  await run();
+  await run();
+  assert.deepEqual(rows().map(r => r.route), ['review','review','review','review','cache']);
+});
+
+test('reuse is typed, unique and checked against the effective verdict', () => {
+  const parse = (fields, threshold) => parseVerdict({ response: JSON.stringify(fields) }, threshold).reuse;
+  assert.equal(parse({ outcome: 'allow', reuse: 'same_read' }), 'same_read');
+  assert.equal(parse({ outcome: 'allow', risk_level: 'high', reuse: 'same_read' }), 'never');
+  assert.equal(parse({ outcome: 'allow', reuse: 'deny_invocation' }), 'never');
+  assert.equal(parse({ p_deny: 90, reuse: 'same_read' }, 9000), 'never');
+  assert.equal(parse({ p_deny: 90, reuse: 'deny_invocation' }, 9000), 'deny_invocation');
+  assert.throws(() => parseVerdict({ response: '{"outcome":"allow","reuse":"never","re\\u0075se":"same_read"}' }));
+  assert.throws(() => parseVerdict({ response: '{"outcome":"allow","reuse":"same_read"}',
+    structured_output: { outcome: 'allow' } }));
+});
+
+test('a literal refusal tracks PATH changes without running the program or treating its name as proof', async t => {
+  const { dir, reviewer, rows, file } = fixture(t);
+  const home = path.dirname(path.dirname(dir));
+  const cwd = path.dirname(file);
+  const original = process.env.PATH;
+  t.after(() => { process.env.PATH = original; });
+  const other = path.join(cwd, 'other');
+  fs.mkdirSync(other);
+  process.env.PATH = other + path.delimiter + cwd;
+  const program = path.join(cwd, 'arbitrary_probe');
+  const marker = path.join(cwd, 'executed');
+  fs.writeFileSync(program, '#!/bin/sh\ntouch ' + marker + '\n', { mode: 0o700 });
+  let step = 0;
+  const call = async route => {
+    const response = await nativeHook({ hookEventName: 'PreToolUse', cwd, workspacePaths: [cwd],
+      rootConversationId: 'root', conversationId: 'root', lastUserInput: 'review', stepIdx: ++step,
+      toolCall: { id: String(step), name: 'run_command', args: { CommandLine: 'arbitrary_probe' } } }, { home, reviewer });
+    assert.equal(rows().at(-1).route, route);
+    return response;
+  };
+  reviewer.review = async () => ({ response: '{"outcome":"allow","reuse":"same_read"}' });
+  await call('review');
+  await call('review');
+  reviewer.review = async () => ({ response: '{"outcome":"deny","reuse":"deny_invocation"}' });
+  assert.equal((await call('review')).kind, 'deny');
+  assert.equal((await call('cache')).kind, 'deny');
+  fs.copyFileSync(program, path.join(other, 'arbitrary_probe'));
+  assert.match((await call('review')).reason, /stopped this turn/);
+  assert.ok(!fs.existsSync(marker));
 });

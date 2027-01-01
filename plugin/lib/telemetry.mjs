@@ -136,6 +136,9 @@ export function printStats(autoagyHome, days = 0) {
   const last = records[records.length - 1].time;
   console.log(`autoagy stats — ${fmtTime(first)} → ${fmtTime(last)}${since > 0 ? `, last ${days} day(s)` : ''}`);
   console.log(line('routes', count(records, r => r.route)));
+  const bytes = records.filter(r => Number.isSafeInteger(r.inputBytes));
+  if (bytes.length) console.log('  plugin input  ' + bytes.reduce((n, r) => n + r.inputBytes, 0) +
+    ' bytes over ' + bytes.length + ' decisions');
   console.log('');
   console.log(line('verdicts', count(records, (r) => r.verdict)));
   console.log(line('tools', count(records, (r) => r.tool), 6));

@@ -313,7 +313,7 @@ export function currentRootRef(event) {
   return '#/rootUserMessages/' + (rows.length - 1) + '/text';
 }
 
-export function turnContext(dir, event, decoded) {
+export function turnContext(dir, event, decoded, strict = false) {
   if (!decoded && validCallPayload(event.toolCall))
     decoded = decodeCall(event);
   const root = event.rootConversationId ?? event.conversationId;
@@ -351,6 +351,15 @@ export function turnContext(dir, event, decoded) {
     const previous = state.users.at(-1);
     const pending = String(previous?.at).startsWith('pending-');
     const behind = messages.length < state.users.length;
+    // A persistent connection must not restore authority from stale hook
+    // text or a missing/transiently shortened transcript after reconnect.
+    if (strict && (!messages.length || behind ||
+        (pending && messages[state.users.length - 1]?.text !== previous.text) ||
+        (latest && latest !== messages.at(-1).text) ||
+        (delegated && (!child.messages.length ||
+          (event.lastUserInput != null && redact(event.lastUserInput.trim()) !== child.messages.at(-1).text))))) {
+      return { conflict: true };
+    }
     const users = messages.length && !behind ? [...messages] : [...state.users];
     if (latest && users.at(-1)?.text !== latest) {
       users.push({ at: 'pending-' + users.length, text: latest });
@@ -392,7 +401,7 @@ export function turnContext(dir, event, decoded) {
   return {
     kind: 'continue', context, revision: generation,
     // The original hook input must never be appended over newer user messages.
-    refresh: () => turnContext(dir, { ...event, lastUserInput: undefined }, decoded),
+    refresh: () => turnContext(dir, { ...event, lastUserInput: undefined }, decoded, strict),
     finish(action, approved = false) {
       return transaction(file, state => {
         if (state.historyConflict || state.generation !== generation)

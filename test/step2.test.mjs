@@ -34,7 +34,8 @@ function fixture(t) {
     toolCall: { id: 'one', name: 'call_mcp_tool', args: { ServerName: 'fixture', ToolName: 'test', Arguments: { action: 'test' } } } };
   const requests = [];
   let stepIdx = 0;
-  const run = (answer, extra = {}) => nativeHook({ ...event, stepIdx: ++stepIdx, ...extra }, { home, reviewer: {
+  const run = (answer, extra = {}) => nativeHook({ ...event, stepIdx: ++stepIdx, ...extra }, { home, effects: e => e.toolCall.args.CommandLine === 'uptime'
+      ? { effect: 'read', version: 'fixture-v1', targets: [] } : undefined, reviewer: {
     verify: () => 'stable', review: async request => {
       requests.push(request);
       if (answer instanceof Error) throw answer;
@@ -502,7 +503,7 @@ test('root revisions invalidate every follow-up while Do not and delegate langua
   const child = { conversationId: 'child', transcriptPath: transcript('child') };
   await action('Do not write', child);
   await action('不要写', child);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3, 'a changed delegation is a new caller input');
   for (const msg of ['继续', '继续', '取消刚才的操作', '先停下', '改主意了', 'cancel that', 'abort', 'never mind']) {
     const before = requests.length;
     user(msg);

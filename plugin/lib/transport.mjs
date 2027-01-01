@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHmac, randomBytes, randomInt } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { sumUsage } from './telemetry.mjs';
 import { framedText } from './history.mjs';
@@ -132,7 +132,7 @@ function verifyTurnLog(rows, turn, message, result) {
 
 // Verify the CLI's own record of this fresh review as well as model receipts.
 // Either one alone can miss clipping. Never use a shortened transcript fallback.
-function verifyLog(home, id, messages, turns, reports, diagnostic) {
+function verifyLog(home, id, messages, turns, reports, diagnostic, cursor) {
   try {
     check(typeof id === 'string' && /^[\w-]+$/.test(id), 'log');
     const file = path.join(home, '.gemini/antigravity-cli/brain', id, '.system_generated/logs/transcript_full.jsonl');
@@ -143,7 +143,13 @@ function verifyLog(home, id, messages, turns, reports, diagnostic) {
       check(st.isFile() && st.uid === process.getuid() && st.nlink === 1, 'log');
       const rows = new Map();
       let previous = -1;
-      for (const line of fs.readFileSync(fd, 'utf8').split('\n')) {
+      const bytes = fs.readFileSync(fd);
+      const hash = data => createHash('sha256').update(data).digest('hex');
+      if (cursor?.offset) {
+        check(cursor.inode === st.ino && bytes.length > cursor.size &&
+          hash(bytes.subarray(0, cursor.size)) === cursor.digest, 'log');
+      }
+      for (const line of bytes.toString('utf8').split('\n')) {
         if (!line.trim()) continue;
         const row = JSON.parse(line);
         const index = row.step_index;
@@ -155,6 +161,9 @@ function verifyLog(home, id, messages, turns, reports, diagnostic) {
         diagnostic.packet = i + 1;
         verifyTurnLog(rows, turn, messages[i], reports[i]);
       }
+      if (cursor) Object.assign(cursor, {
+        offset: turns.at(-1).last + 1, inode: st.ino, size: bytes.length, digest: hash(bytes),
+      });
     } finally { fs.closeSync(fd); }
   } catch (error) {
     if (error?.stage) throw error;
@@ -163,7 +172,7 @@ function verifyLog(home, id, messages, turns, reports, diagnostic) {
 }
 
 const receiptKey = new Set(['receipts']);
-const assessmentKeys = new Set(['risk_level', 'user_authorization', 'outcome', 'p_deny', 'rationale']);
+const assessmentKeys = new Set(['risk_level', 'user_authorization', 'outcome', 'p_deny', 'rationale', 'reuse']);
 
 function duplicateKey(json, keys) {
   let depth = 0;
@@ -348,6 +357,7 @@ function verify(run, home, messages, codes, options, reports, diagnostic, turns)
     const verified = final && options.validateFinal
       ? options.validateFinal(events, offset) : validateTurn(steps, offset);
     errors += verified.errors;
+    if (verified.errors) options.onRecoveredError?.();
     check(errors <= maxErrorSteps, 'stream');
     turns.push(verified);
     if (final) {
@@ -386,6 +396,48 @@ export function prepareReview(content) {
   let used = false;
   return {
     input: messages.map(text => JSON.stringify({ event: 'user', message: { content: text } }) + '\n').join(''),
+    // A live pipe has one init per process. Commit each packet only after
+    // matching the ordered steps, native log and this packet's fresh receipt.
+    async exchange(home, cursor, send, options) {
+      check(!used);
+      used = true;
+      const reports = [];
+      const diagnostic = { packets: messages.length, checkpoint: false };
+      try {
+        for (const [i, message] of messages.entries()) {
+          diagnostic.packet = i + 1;
+          const final = i === messages.length - 1;
+          const events = await send(message, final);
+          const init = events[0], id = init.conversation_id;
+          check(init.event === 'init' && typeof id === 'string' && /^[\w-]+$/.test(id) &&
+            (!cursor.id || cursor.id === id), 'init');
+          cursor.id = id;
+          options.validateInit(init.init);
+          const result = events.at(-1).result;
+          check(events.at(-1).event === 'result' && result.conversation_id === id);
+          reports.push(result);
+          check(result.status === 'SUCCESS' && !result.error);
+          const steps = events.slice(1, -1);
+          for (const event of steps) {
+            const step = event.step_update;
+            check(event.event === 'step_update' && step.conversation_id === id &&
+              step.subagent_info == null && step.tool_calls == null && Number.isSafeInteger(step.step_index) &&
+              stepTypes.has(step.step_type) && stepStates.has(step.state) && (final || step.step_type !== 'tool'));
+            if (step.step_type === 'checkpoint') diagnostic.checkpoint = true;
+          }
+          check(steps.length && steps[0].step_update.step_index === cursor.offset &&
+            steps[0].step_update.step_type === 'user_input');
+          const turn = final ? options.validateFinal(events, cursor.offset) : validateTurn(steps, cursor.offset);
+          check(turn.errors === 0, 'session');
+          verifyLog(home, id, [message], [turn], [result], diagnostic, cursor);
+          const checked = checkPacket(result, codes[i], final, options);
+          check(!checked.parseError && !checked.receiptMismatch, 'receipt');
+        }
+        return reports.at(-1);
+      } finally {
+        options.onUsage(sumUsage(reports).usage);
+      }
+    },
     verify(run, home, options = {}) {
       const reports = [], turns = [];
       const diagnostic = { packets: messages.length, packet: 1, checkpoint: false, steps: [] };

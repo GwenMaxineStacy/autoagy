@@ -365,8 +365,8 @@ test('command options, length, lookup and permission controls at all three level
   for (const Cwd of ['relative', path.join(home, 'missing'), 1]) route('run_command', { ...args, Cwd }, Cwd === path.join(home, 'missing') ? 'review' : 'reject');
   for (const size of [8191, 8192, 8193])
     route('run_command', { CommandLine: 'echo ' + 'x'.repeat(size - 5) }, size > 8192 ? 'review' : 'exempt');
-  route('run_command', { CommandLine: 'uptime' }, 'lookup');
-  route('run_command', { CommandLine: 'sort notes' }, 'lookup');
+  route('run_command', { CommandLine: 'uptime' }, 'review');
+  route('run_command', { CommandLine: 'sort notes' }, 'review');
   for (const name of ['read_file', 'run_command', 'ask_question', 'manage_task']) {
     for (const key of ['retryReason', 'Escalation', 'force_review', 'forceReapproval', 'mustReview',
       'requireReview', 'BypassSandbox', 'additional_permissions', 'unsandboxed', 'elevated',

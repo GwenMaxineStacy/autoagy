@@ -6,11 +6,12 @@ import { guard } from '../lib/machines.mjs';
 
 async function dispatch(event) {
   switch (event?.hookEventName) {
+    case 'SessionStart':
     case 'PreInvocation':
     case 'PostToolUse':
     case 'PreToolUse': {
-      const { nativeHook } = await import('../lib/review.mjs');
-      return nativeHook(event);
+      const { commandHook } = await import('../lib/connection.mjs');
+      return commandHook(event);
     }
     default: return { kind: 'deny', reason: 'Unsupported hook event.' };
   }

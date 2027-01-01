@@ -422,7 +422,7 @@ test('build is repeatable, protects modified outputs, and cannot publish a parti
     assert.deepEqual(fs.readFileSync(path.join(copy, file)), fs.readFileSync(path.join(home, file)), file);
   }
   assert.deepEqual(fs.readdirSync(path.join(copy, 'lib')).sort(), [
-    'approval-cache.mjs', 'command-safety.mjs', 'context.mjs', 'exemptions.mjs', 'history.mjs', 'investigation.mjs', 'lock.mjs', 'machines.mjs',
+    'approval-cache.mjs', 'command-safety.mjs', 'connection.mjs', 'context.mjs', 'exemptions.mjs', 'guardian.mjs', 'history.mjs', 'investigation.mjs', 'lock.mjs', 'machines.mjs',
     'network.mjs', 'notify.mjs', 'paths.mjs', 'privacy.mjs', 'review.mjs', 'reviewer.mjs', 'sandbox.mjs', 'telemetry.mjs', 'tool-call.mjs', 'tool-fields.mjs', 'transport.mjs',
   ]);
   const local = path.join(copy, 'local.txt');

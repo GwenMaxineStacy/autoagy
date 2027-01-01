@@ -209,8 +209,7 @@ function command(event, home, decoded) {
   const rgConfigured = Boolean(process.env.RIPGREP_CONFIG_PATH || args.RIPGREP_CONFIG_PATH);
   let safeGit;
   const git = () => safeGit ??= simpleGitConfig(path.resolve(cwd));
-  const result = classifyCommand(line, { read, directory, tree, protectedName, rgConfigured, git });
-  return result.target ? { ...result, target: path.resolve(cwd, result.target) } : result;
+  return classifyCommand(line, { read, directory, tree, protectedName, rgConfigured, git });
 }
 
 export function classify(event, home = os.homedir(), decoded = decodeCall(event)) {
