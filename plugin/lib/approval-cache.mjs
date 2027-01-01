@@ -9,7 +9,7 @@ const limit = 64;
 const miss = Object.freeze({ kind: 'miss' });
 const disabled = { lookup: () => miss, save: () => false, discard: () => false };
 
-function canonical(value) {
+export function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
@@ -21,10 +21,10 @@ const digest = value => createHash('sha256').update(JSON.stringify(canonical(val
 
 // The slot identifies an action, the stamp identifies this version of its
 // target. Keeping them separate lets a changed target evict the old grant.
-export function approvalCache(dir, event, scope, identity) {
+export function approvalCache(dir, event, scope, identity, decoded) {
   const { rootConversationId: root, conversationId, stepIdx: step, toolCall, cwd, workspacePaths } = event;
-  if (typeof root !== 'string' || !root.trim() || toolCall.name !== 'run_command') return disabled;
-  const session = digest(['v2', root, conversationId]);
+  if (typeof root !== 'string' || !root.trim() || decoded?.op !== 'command') return disabled;
+  const session = digest(['v4', root, conversationId]);
   const folder = path.join(dir, 'approvals');
   const file = path.join(folder, session);
   const lock = file + '.lock';

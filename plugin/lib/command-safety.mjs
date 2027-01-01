@@ -48,7 +48,7 @@ const review = Object.freeze({ kind: 'review' });
 
 // Only the forms below may reach exemption or a cache lookup. Filesystem
 // predicates are supplied by the caller, so parsing has no I/O.
-export function classifyCommand(line, { read, directory, tree, protectedName, rgConfigured }) {
+export function classifyCommand(line, { read, directory, tree, protectedName, rgConfigured, git }) {
   const commands = literalCommands(line);
   if (!commands.length) return review;
   const gitOption = /^(?:--(?:oneline|short|branch|porcelain(?:=v[12])?|stat|cached|staged|name-only|name-status|no-color|no-patch|no-ext-diff|no-textconv|show-current|show-toplevel|all|list|graph|decorate|no-decorate|max-count=\d+)|-[0-9]+|-[abrsuvp]+|-n\d+|--$)$/;
@@ -58,6 +58,7 @@ export function classifyCommand(line, { read, directory, tree, protectedName, rg
     if (bin === 'echo') return true;
     if (/^(node|git|python3)$/.test(bin) && rest.length === 1 && rest[0] === '--version') return true;
     if (bin === 'git') {
+      if (!git?.()) return false;
       const sub = rest.shift();
       if (!/^(status|diff|log|show|branch|rev-parse|ls-files|ls-tree|describe|blame)$/.test(sub)) return false;
       if (sub === 'branch' && !rest.every(a => ['-a', '--all', '-r', '-v', '--list', '--show-current'].includes(a))) return false;
@@ -69,6 +70,8 @@ export function classifyCommand(line, { read, directory, tree, protectedName, rg
       while (rest.length && rest[0].startsWith('-')) {
         const flag = rest.shift();
         if (flag === '--') break;
+        // Check mode opens paths supplied by the list, not just the named file.
+        if (bin.endsWith('sum') && flag.includes('c')) return false;
         if (/^(head|tail)$/.test(bin) && /^-[nc]$/.test(flag) && /^\d+$/.test(rest[0])) rest.shift();
         else if (!/^(?:-[nc]?\d+|-[nlwbcumq]+)$/.test(flag)) return false;
       }

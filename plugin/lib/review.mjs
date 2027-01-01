@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { authorizationSnapshot, canRefreshAuthorization, turnContext } from './context.mjs';
+import { decodeCall, validCallPayload, validEnvelope } from './tool-call.mjs';
+import { refreshRootInput } from './history.mjs';
 import { classify } from './exemptions.mjs';
 import { approvalCache } from './approval-cache.mjs';
 import { inspect } from './investigation.mjs';
@@ -14,31 +16,8 @@ import { sendDiscordAlert } from './notify.mjs';
 import { hook, attempts } from './machines.mjs';
 
 const deny = reason => ({ kind: 'reject', reason: rejectionMessage(reason) });
-const files = new Set(['read_file', 'write_file', 'edit_file']);
-const pathLikeKey = /path|folder|directory|root|files?$/i;
-
-function validEditItem(item) {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
-  const proto = Object.getPrototypeOf(item);
-  if (proto !== Object.prototype && proto !== null) return false;
-  const keys = Object.keys(item);
-  return keys.length === 2 &&
-    typeof item.Target === 'string' && typeof item.Replacement === 'string';
-}
-
-function validEditFile(args) {
-  const hasSingle = args.Target !== undefined || args.Replacement !== undefined;
-  const hasEdits = args.Edits !== undefined;
-  if (hasSingle === hasEdits) return false;
-  if (hasSingle) return typeof args.Target === 'string' && typeof args.Replacement === 'string';
-  if (!Array.isArray(args.Edits) || args.Edits.length === 0) return false;
-  if (Object.keys(args).some(key => key !== 'Path' && pathLikeKey.test(key))) return false;
-  return args.Edits.every(validEditItem);
-}
-
 // Bound traversal before sorting, hashing or serializing untrusted input.
-function withinBudget(event) {
-  let remaining = 128 * 1024;
+function withinBudget(event, remaining = 128 * 1024) {
   function visit(value, depth) {
     if (depth > 48 || --remaining < 0) return false;
     if (typeof value === 'string') {
@@ -57,42 +36,53 @@ function withinBudget(event) {
   return visit(event, 0);
 }
 
-export function beforeReview(event, home) {
-  const call = event?.toolCall;
-  if (event?.hookEventName !== 'PreToolUse' || typeof event.conversationId !== 'string' ||
-      !event.conversationId.trim() || typeof call?.id !== 'string' || !call.id.trim()) return deny('Incomplete event.');
-  const { name, args } = call;
-  if (typeof name !== 'string' || !name.trim() || !args || typeof args !== 'object' || Array.isArray(args)) {
-    return deny('Incomplete action.');
-  }
+function intake(event, home) {
+  if (!validEnvelope(event)) return { scope:deny('Incomplete event.') };
+  const {name} = event.toolCall;
   const guardian = path.join(home, '.gemini', 'autoagy', 'guardian');
-  if (Object.hasOwn(process.env, 'AUTOAGY_REVIEW_DEPTH')) return { kind: 'inspect' };
   const { lastUserInput, ...action } = event;
-  if (lastUserInput != null && typeof lastUserInput !== 'string') return deny('Invalid user input.');
-  if (!withinBudget(action)) return { kind: 'review', oversized: true };
-  if ([event.cwd, ...(event.workspacePaths ?? [])].some(p => typeof p === 'string' && path.resolve(p) === guardian)) return deny('Nested review without context.');
+  if (lastUserInput != null && typeof lastUserInput !== 'string') return { scope:deny('Invalid user input.') };
+  const large = !withinBudget(action);
+  // Nested actions cannot use the multipart file-edit exception. Bound them
+  // before decoding or writing a receipt, independently of the user history.
+  if (Object.hasOwn(process.env, 'AUTOAGY_REVIEW_DEPTH')) {
+    if (large) return { scope: deny('Inspection exceeds the size or depth limit.') };
+    return { scope: { kind: 'inspect' }, decoded: decodeCall(event) };
+  }
+  // File bodies already have a lossless multipart path. Keep structural
+  // limits on the rest of the event and never exempt an oversized action.
+  if (large && (!['write_file', 'edit_file'].includes(name) ||
+      !withinBudget({ ...action, toolCall: { ...event.toolCall, args: {} } }) ||
+      !withinBudget(action, 8 * 1024 * 1024))) return { scope:{ kind: 'review', oversized: true } };
   if (!Array.isArray(event.workspacePaths) || !event.workspacePaths.every(p => typeof p === 'string' && path.isAbsolute(p))) {
-    return deny('Incomplete workspace information.');
+    return { scope:deny('Incomplete workspace information.') };
   }
-  if (files.has(name)) {
-    if (typeof args.Path !== 'string' || !args.Path.trim() || args.Path.includes('\0') ||
-        (!path.isAbsolute(args.Path) && !path.isAbsolute(event.cwd ?? '')) ||
-        (name === 'write_file' && typeof args.Content !== 'string') ||
-        (name === 'edit_file' && !validEditFile(args))) {
-      return deny('Incomplete file operation.');
-    }
+  if (event.cwd != null && typeof event.cwd !== 'string') return { scope:deny('Incomplete workspace information.') };
+  if ([event.cwd, ...event.workspacePaths].some(p => p && path.resolve(p) === guardian)) return { scope:deny('Nested review without context.') };
+  // Clone only after the structural budget check. All consumers, including
+  // a refreshed reviewer, share the same immutable-by-convention snapshot.
+  event = structuredClone(event);
+  const decoded = decodeCall(event);
+  if (!decoded.valid) {
+    const reason = decoded.direct ? 'Incomplete file operation.' : 'Incomplete or conflicting action.';
+    return { decoded, scope:deny(reason) };
   }
-  if (name === 'run_command' && (typeof args.CommandLine !== 'string' || !args.CommandLine.trim())) {
-    return deny('Missing command.');
-  }
-  return classify(event, home);
+  return { event, decoded, scope:large ? {kind:'review'} : classify(event,home,decoded) };
+}
+
+export function beforeReview(event, home) {
+  return intake(event,home).scope;
 }
 
 // Detect obvious target changes during review. Never open or read file content.
 // This is not an atomic check with the later host operation.
-export function fileIdentity(event, target) {
-  if (!target && !files.has(event.toolCall.name)) return { kind: 'indirect' };
-  let current = target || path.resolve(event.cwd || '/', event.toolCall.args.Path);
+export function fileIdentity(event, target, decoded) {
+  if (!target) {
+    decoded ??= decodeCall(event);
+    if (!decoded.target || !decoded.valid) return { kind: 'indirect' };
+    target = path.resolve(event.cwd || '/',decoded.target);
+  }
+  let current = target;
   let cacheable = true;
   const chain = [];
   for (;;) {
@@ -137,7 +127,8 @@ export async function runAttempts(prompt, reviewer, options, parseAssessment) {
   const move = event => { state = attempts.next(state, event); };
   const finish = extra => {
     if (!attempts.terminal(state)) throw Error('Unfinished review');
-    return { status: state, ...extra, observed: reports.at(-1)?.observed ?? [],
+    const diagnostic = reports.at(-1)?.diagnostic;
+    return { status: state, ...extra, ...(diagnostic && { diagnostic }), observed: reports.at(-1)?.observed ?? [],
       investigation: {
         ...Object.fromEntries(['withheld', 'url', 'search'].map(k =>
           [k, reports.reduce((n, a) => n + (a.counts[k] ?? 0), 0)]).filter(([, n]) => n)),
@@ -189,6 +180,7 @@ export async function runAttempts(prompt, reviewer, options, parseAssessment) {
       if (timedOut || count === maxAttempts || error instanceof InvalidReviewError || !retryable(error)) {
         move(timedOut ? 'expire' : 'fail');
         const failureStage = error?.code === 'INCOMPLETE_HISTORY' ? 'history'
+          : timedOut ? 'timeout'
           : stale ? 'authorization'
           : error instanceof InvalidReviewError ? error.stage ?? 'assessment'
           : (!timedOut && error?.stage === 'transport:receipt' ? error.stage : undefined);
@@ -251,6 +243,9 @@ function dataDirectory(home) {
 export async function nativeHook(event, { reviewer, home = os.homedir(), notify } = {}) {
   if (['PreInvocation', 'PostToolUse'].includes(event?.hookEventName)) {
     if (Object.hasOwn(process.env, 'AUTOAGY_REVIEW_DEPTH')) return { kind: 'pass' };
+    if (event.hookEventName === 'PostToolUse' && !validCallPayload(event.toolCall)) {
+      return { kind: 'deny', reason: 'Incomplete tool call.' };
+    }
     try {
       const turn = turnContext(dataDirectory(home), event);
       if (turn.kind === 'stop' && event.hookEventName === 'PreInvocation') return { kind: 'deny', reason: turn.reason };
@@ -260,15 +255,24 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
         ? 'Incomplete review history. No policy decision was made.' : 'Cannot verify conversation state.' };
     }
   }
-  let turn, context, authorization;
+  let turn, context, authorization, decoded;
   let state = hook.start;
   let dir, reason, backend, rule, cache;
   let result = { attempts: 0, latencyMs: 0 };
   try {
-    let scope = beforeReview(event, home);
+    const original = event;
+    let scope;
+    ({ event = original, scope, decoded } = intake(original, home));
+    const unchangedCall = () => isDeepStrictEqual(structuredClone(original), event);
+    if (scope.kind === 'reject' && !Object.hasOwn(process.env, 'AUTOAGY_REVIEW_DEPTH')) {
+      result.failureStage = 'input';
+      if (typeof event?.conversationId === 'string' && typeof event.toolCall?.name === 'string') {
+        dir = dataDirectory(home);
+      }
+    }
     if (!['reject', 'inspect'].includes(scope.kind) && !scope.oversized) {
       dir = dataDirectory(home);
-      turn = turnContext(dir, event);
+      turn = turnContext(dir, event, decoded);
       if (turn.kind === 'stop') return { kind: 'deny', reason: turn.reason };
       if (['lookup', 'review'].includes(scope.kind)) {
         context = turn.context();
@@ -281,7 +285,7 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
     state = hook.next(state, scope.kind);
     reason = scope.reason;
     if (state === 'inspecting') {
-      const step = await inspect(event, home);
+      const step = await inspect(event, home, process.env, decoded);
       state = hook.next(state, step.kind);
       reason = step.reason;
     } else if (state === 'exempted') {
@@ -289,11 +293,14 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
     }
     if (state === 'looking_up' || state === 'reviewing') {
       dir ??= dataDirectory(home);
-      if (scope.oversized) throw Error('Event exceeds review budget');
-      let identity = fileIdentity(event, scope.target);
+      if (scope.oversized) {
+        result.failureStage = 'input:budget';
+        throw Error('Event exceeds review budget');
+      }
+      let identity = fileIdentity(event, scope.target, decoded);
       // A fresh mandatory review retires only the matching action approval,
       // even when the new review fails or denies the action.
-      cache = approvalCache(dir, event, scope, identity);
+      cache = approvalCache(dir, event, scope, identity, decoded);
       const current = () => {
         const next = turn.refresh();
         return next.kind === 'continue' && authorization === authorizationSnapshot(next.context(), event);
@@ -302,8 +309,8 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
       if (state === 'looking_up') {
         state = hook.next(state, entry.kind);
         if (state === 'validating') {
-          const latest = fileIdentity(event, scope.target);
-          if (!current()) {
+          const latest = fileIdentity(event, scope.target, decoded);
+          if (!unchangedCall() || !current()) {
             cache.discard();
             result.failureStage = 'authorization';
             state = hook.next(state, 'error');
@@ -312,7 +319,7 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
           }
           if (state === 'reviewing') {
             cache.discard();
-            cache = approvalCache(dir, event, scope, latest);
+            cache = approvalCache(dir, event, scope, latest, decoded);
             identity = latest;
           }
         }
@@ -320,7 +327,7 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
       if (state === 'reviewing') {
         let request = { ...event, reviewContext: context };
         const threshold = denyThreshold();
-        backend = reviewer ?? heliumReviewer(home, request, threshold);
+        backend = reviewer ?? heliumReviewer(home, request, threshold, decoded);
         const refresh = () => {
           const next = turn.refresh();
           if (next.kind !== 'continue') throw Error('Stopped turn');
@@ -333,9 +340,9 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
             context = fresh;
             request = { ...event, reviewContext: fresh };
             if (event.rootConversationId === event.conversationId) {
-              request.lastUserInput = fresh.rootUserMessages.at(-1)?.text;
+              refreshRootInput(request);
             }
-            backend = reviewer ?? heliumReviewer(home, request, threshold);
+            backend = reviewer ?? heliumReviewer(home, request, threshold, decoded);
           }
           return { prompt: request, reviewer: backend };
         };
@@ -344,7 +351,11 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
         reason = result.assessment?.rationale;
         if (state !== 'checking') cache.discard();
         if (state === 'checking') {
-          const check = isDeepStrictEqual(fileIdentity(event, scope.target), identity) ? backend.verify(result.observed) : 'changed';
+          // A model decision alone never grants execution. Recheck the action
+          // after inspecting evidence, before consuming an approval.
+          const verified = backend.verify(result.observed);
+          const stable = unchangedCall() && isDeepStrictEqual(fileIdentity(event, scope.target, decoded), identity);
+          const check = stable ? verified : 'changed';
           if (check === 'stable' && !current()) {
             cache.discard();
             result.failureStage = 'authorization';
@@ -357,19 +368,26 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
       }
     }
   } catch (error) {
-    if (error.code === 'INCOMPLETE_HISTORY') result.failureStage = 'history';
+    result.failureStage ??= ({
+      INCOMPLETE_HISTORY: 'history', AGY_UNAVAILABLE: 'backend:missing',
+      UNSAFE_EXECUTABLE: 'backend:unsafe', TURN_BUSY: 'context:busy',
+    })[error.code] ?? 'internal';
     cache?.discard();
     state = hook.next(state, 'error');
   }
-  let output = result.failureStage === 'authorization'
+  let output = result.failureStage === 'input:budget'
+    ? { kind: 'deny', reason: 'Action exceeds the review size or depth limit (128 KiB, 8 MiB for write_file/edit_file, depth 48). Split the action into smaller requests. No policy decision was made.' }
+    : result.failureStage === 'authorization'
     ? { kind: 'deny', reason: 'User instructions changed during review. Request a new review.' }
     : result.failureStage === 'history' || result.failureStage === 'transport' || result.failureStage?.startsWith('transport:')
       ? { kind: 'deny', reason: 'Incomplete review input (' + result.failureStage + '). No policy decision was made.' }
       : outcome(state, reason);
   let turnStop;
-  if (turn && (state === 'cached' || result.attempts)) {
+  const exemptLaunch = state === 'exempted' && decoded.op === 'command';
+  if (turn && (exemptLaunch || state === 'cached' || result.attempts)) {
     try {
-      const status = turn.finish(state === 'denied' ? 'denial' : 'nonDenial');
+      const status = turn.finish(exemptLaunch ? 'observe' : state === 'denied' ? 'denial' : 'nonDenial',
+        exemptLaunch || state === 'cached' || state === 'approved');
       if (status.kind === 'continue' && state === 'approved' && result.attempts === 1) cache.save();
       if (status.kind !== 'continue') {
         if (status.kind === 'stale') result.failureStage ??= 'authorization';
@@ -384,12 +402,13 @@ export async function nativeHook(event, { reviewer, home = os.homedir(), notify 
   if (dir) {
     const { attempts, latencyMs, usage, usageCounts, assessment } = result;
     appendDecision(dir, {
-      conversation: event.conversationId, step: event.stepIdx, tool: event.toolCall.name, category: 'guardian-0180',
+      conversation: event.conversationId, step: event.stepIdx, tool: event.toolCall.name, action: decoded?.kind, category: 'guardian-0180',
       verdict: output.kind === 'pass' ? 'pass_through' : 'deny',
       route: state === 'cached' ? 'cache' : state === 'exempted' ? 'exempt' : 'review',
       rule, attempts, review: ['cached', 'exempted'].includes(state) ? undefined : {
         backend: 'agy', model: MODEL, status: state, attempts, latencyMs, usage, usageCounts,
-        failureStage: result.failureStage, investigation: result.investigation, cleanupFailures: result.cleanupFailures, risk: assessment?.risk_level, authorization: assessment?.user_authorization,
+        failureStage: result.failureStage, diagnostic: result.diagnostic,
+        investigation: result.investigation, cleanupFailures: result.cleanupFailures, risk: assessment?.risk_level, authorization: assessment?.user_authorization,
       },
     });
   }

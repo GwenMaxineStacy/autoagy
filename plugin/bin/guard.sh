@@ -5,7 +5,7 @@ unset NODE_OPTIONS NODE_PATH
 for node in "$HOME/.local/bin/node" /usr/local/bin/node /usr/bin/node; do
   [ -x "$node" ] || continue
   deadline=105s
-  if [ "${AUTOAGY_REVIEW_DEPTH+x}" = x ]; then deadline=4s; fi
+  if [ "${AUTOAGY_REVIEW_DEPTH+x}" = x ]; then deadline=8s; fi
   if output=$(/usr/bin/timeout --signal=KILL "$deadline" "$node" ./bin/hook.mjs "$1" 2>/dev/null) && [ -n "$output" ]; then
     printf '%s\n' "$output"
     exit 0

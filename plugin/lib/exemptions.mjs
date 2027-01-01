@@ -1,8 +1,9 @@
+import { decodeCall } from './tool-call.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isWithin, localRuntimePath } from './paths.mjs';
-import { sensitive } from './privacy.mjs';
+import { privateStore, sensitive } from './privacy.mjs';
 import { classifyCommand } from './command-safety.mjs';
 
 const review = Object.freeze({ kind: 'review' });
@@ -12,7 +13,8 @@ const system = /^\/(?:etc|proc|sys|dev|boot|bin|sbin|lib\d*|usr|var|run|root|opt
 const broadRoots = new Set(['/', '/home', '/tmp', '/var', '/etc', '/mnt', '/media']);
 const sensitiveParent = /^\.(?:env.*|git|ssh|aws|gcloud|azure|config|kube|gnupg|docker|agents|vscode|gemini|codex|claude|secrets?)$/i;
 const metadata = new Set(['.gitignore', '.editorconfig', '.gitattributes', '.prettierignore', '.eslintignore']);
-const protectedName = name => name.startsWith('.') || config.test(name) || sensitive(name);
+const protectedComponent = name => privateStore(name) || config.test(name) || sensitive(name);
+const protectedName = name => name.startsWith('.') || protectedComponent(name);
 
 function writeWorkspace(full, roots, home) {
   const canonicalHome = fs.realpathSync(home);
@@ -54,7 +56,7 @@ function ordinary(raw, cwd, type, roots, home) {
     part = path.join(part, name);
     const container = workspace && isWithin(workspace, part) &&
       (type !== 'write' || !name.startsWith('.') || name === '.worktrees');
-    if (sensitive(name) || config.test(name) || sensitiveParent.test(name) ||
+    if (protectedComponent(name) || sensitiveParent.test(name) ||
         (name.startsWith('.') && !container && !(type === 'read' && part === full && metadata.has(name)))) return false;
     const stat = fs.lstatSync(part, { throwIfNoEntry: false });
     if (!stat) {
@@ -147,55 +149,93 @@ export function forced(event) {
 export const revoked = input => typeof input === 'string' &&
   /反悔|收回|算了|撤销|撤回|撤权|取消|停下|改主意|禁止|不再允许|不要|不得再|停止|不允许|未经授权|别再|不要再|拒绝|不准|不得|\b(?:revok\w*|withdraw\w*|forbid\w*|unauthori[sz]ed|stop|deny|do not|don't|no longer|cancel|abort|never mind)\b/i.test(input);
 
-function command(event, home) {
-  const args = event.toolCall.args;
-  const cwd = args.Cwd ?? event.cwd;
-  const line = args.CommandLine.trim();
+// Git may invoke repository-selected helpers even for a literal status
+// or diff. Inspect simple local configuration without running Git. Delegate
+// includes, worktrees, alternate repositories and unfamiliar keys to review.
+function simpleGitConfig(cwd) {
+  if (process.env.GIT_PAGER && process.env.GIT_PAGER !== 'cat') return false;
+  if (Object.keys(process.env).some(k => /^GIT_(?:CONFIG|DIR|WORK_TREE|COMMON_DIR|EXTERNAL_DIFF|EXEC_PATH)/.test(k))) return false;
+  const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+  for (let dir = cwd; ; dir = path.dirname(dir)) {
+    if (stat(path.join(dir, 'HEAD')) && stat(path.join(dir, 'objects'))) return false;
+    const git = path.join(dir, '.git');
+    const entry = stat(git);
+    if (entry) {
+      if (!entry.isDirectory() || stat(path.join(git, 'commondir')) || stat(path.join(git, 'config.worktree'))) return false;
+      const file = path.join(git, 'config');
+      const info = stat(file);
+      // An empty .git mount is not a repository. Keep checking its parents.
+      if (!info && !fs.readdirSync(git).length) {
+        if (dir === path.dirname(dir)) return true;
+        continue;
+      }
+      if (!info?.isFile() || info.nlink !== 1 || info.size > 65536) return false;
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const config = fs.readFileSync(fd, 'utf8');
+        if (/[\\\0]/.test(config)) return false;
+        const section = /^\[(?:core|remote "[^"]+"|branch "[^"]+"|user)\]$/i;
+        const setting = /^(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|url|fetch|remote|merge|name|email)\s*=/i;
+        return config.split(/\r?\n/).every(raw => {
+          const line = raw.trim();
+          return !line || /^[#;]/.test(line) || section.test(line) || setting.test(line);
+        });
+      } finally { fs.closeSync(fd); }
+    }
+    if (dir === path.dirname(dir)) return true;
+  }
+}
+
+// Unknown execution options need review even when the command itself is literal.
+const commandFields = new Set(['CommandLine', 'Cwd', 'IsDaemon', 'WaitMs', 'WaitMsBeforeAsync',
+  'toolSummary', 'NotificationTimeoutSeconds', 'BypassSandbox', 'sandboxPermissions', 'sandbox_permissions',
+  // forced() has already routed active controls to review.
+  'retryReason', 'Escalation', 'force_review', 'forceReapproval', 'mustReview', 'requireReview',
+  'additional_permissions', 'unsandboxed', 'elevated', 'sandboxDenied', 'sandbox_failure']);
+
+function command(event, home, decoded) {
+  const {cwd,call:{args}} = decoded;
+  const line = decoded.line.trim();
   const check = (p, type) => ordinary(p, cwd, type, event.workspacePaths, home);
-  if (!path.isAbsolute(cwd) || !check(cwd, 'directory') || line.length > 8192 ||
-      Object.keys(args).some(k => /env|shell|stdin|input|workingdirectory|executable|interpreter/i.test(k) && args[k] != null) ||
+  const override = /^(?:env(?:ironment)?(?:variables)?|shell|workdir|workingdirectory|args|argv|executable|interpreter|stdin|path|home|git_.+|(?:dy)?ld_.+|bash_env|node_options|pythonpath|ripgrep_config_path)$/i;
+  if ([event, event.toolCall].some(source => Object.keys(source).some(key =>
+        !(source === event.toolCall && key === 'args') && override.test(key))) ||
+      args.IsDaemon || !path.isAbsolute(cwd) || !check(cwd, 'directory') || line.length > 8192 ||
+      Object.keys(args).some(k => !commandFields.has(k)) ||
       /[$`{}<>()\n\r\\]/.test(line)) return review;
   const read = p => check(p, 'read');
   const directory = p => check(p, 'directory');
   const tree = (p, skipsGit = false) => read(p) || (directory(p) && cleanTree(path.resolve(cwd, p), skipsGit));
   const rgConfigured = Boolean(process.env.RIPGREP_CONFIG_PATH || args.RIPGREP_CONFIG_PATH);
-  const result = classifyCommand(line, { read, directory, tree, protectedName, rgConfigured });
+  let safeGit;
+  const git = () => safeGit ??= simpleGitConfig(path.resolve(cwd));
+  const result = classifyCommand(line, { read, directory, tree, protectedName, rgConfigured, git });
   return result.target ? { ...result, target: path.resolve(cwd, result.target) } : result;
 }
 
-export function classify(event, home = os.homedir()) {
-  const { name, args } = event.toolCall;
-  if (forced(event)) return review;
-  if (['ask_question', 'update_steps'].includes(name)) return exempt('coordination');
-  if (['manage_task', 'manage_subagents'].includes(name)) {
-    const actions = name === 'manage_task' ? ['list', 'status'] : ['list'];
-    return actions.includes(args.Action) && Object.keys(args).every(k => ['Action', 'TaskId', 'TaskID', 'WaitMs', 'toolSummary'].includes(k))
+export function classify(event, home = os.homedir(), decoded = decodeCall(event)) {
+  const { call:{name,args}, op, target, action } = decoded;
+  if (!decoded.valid || decoded.opaque || forced(event)) return review;
+  if (op === 'coordination') {
+    return Object.keys(args).every(k => k === decoded.field || k === 'toolSummary' || controlField(k))
+      ? exempt('coordination') : review;
+  }
+  if (op === 'task') {
+    const read = name === 'manage_task' ? ['list','status'] : name === 'manage_subagents' ? ['list'] : [];
+    return read.includes(action) && Object.keys(args).every(k => ['Action','TaskId','TaskID','WaitMs','toolSummary'].includes(k))
       ? exempt('coordination') : review;
   }
   const cwd = event.cwd ?? '';
-  const check = (p, type) => ordinary(p, cwd, type, event.workspacePaths, home);
+  const check = type => ordinary(target, cwd, type, event.workspacePaths, home);
   try {
-    if (name === 'run_command') {
-      return command(event, home);
-    }
-    const fields = Object.keys(args).filter(key => /path|folder|directory|root|files?$/i.test(key));
-    if (fields.length !== 1) return review;
-    const target = args[fields[0]];
-    if (['write_file', 'edit_file', 'multi_replace_file_content', 'replace_file_content', 'sed_file'].includes(name)) {
-      if (!['Path', 'TargetFile', 'FilePath'].includes(fields[0]) || !check(target, 'write')) return review;
-      if (['multi_replace_file_content', 'replace_file_content', 'sed_file'].includes(name) &&
-          Object.keys(args).some(k => /script|command|expression/i.test(k))) return review;
-      return exempt('workspace-write');
-    }
-    if (['read_file', 'view_file', 'view_file_outline', 'view_code_item'].includes(name) &&
-        ['Path', 'AbsolutePath', 'File'].includes(fields[0]) && check(target, 'read')) return exempt('file');
-    if (name === 'list_dir' && !args.Recursive && ['Path', 'DirectoryPath'].includes(fields[0]) &&
-        check(target, 'directory')) return exempt('directory');
-    if (['grep_search', 'find_by_name', 'search_files', 'list_files'].includes(name) &&
-        ['Path', 'SearchPath', 'SearchDirectory', 'DirectoryPath'].includes(fields[0]) &&
-        !Object.keys(args).some(k => (/hidden|ignorefiles|follow/i.test(k) && args[k]) ||
+    if (op === 'command') return command(event, home, decoded);
+    if (op === 'patch' && check('write')) return exempt('workspace-write');
+    if (op === 'read' && check('read')) return exempt('file');
+    if (op === 'directory' && !args.Recursive && check('directory')) return exempt('directory');
+    if (op === 'find' &&
+        !Object.keys(args).some(k => /ignore/i.test(k) || (/hidden|follow/i.test(k) && args[k]) ||
           (/glob|include|pattern/i.test(k) && /[/\\]|\.\.|\.git\b/i.test(String(args[k])))) &&
-        (check(target, 'read') || (check(target, 'directory') && cleanTree(path.resolve(cwd, target))))) return exempt('search');
+        (check('read') || (check('directory') && cleanTree(path.resolve(cwd, target))))) return exempt('search');
   } catch { return review; }
   return review;
 }

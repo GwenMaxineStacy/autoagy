@@ -13,7 +13,7 @@ export function isWithin(child, parent) {
   const p = comparable(parent);
   if (c === p) return true;
   const rel = path.relative(p, c);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }
 
 // The launchers and their installation trees must never be ordinary workspace writes.

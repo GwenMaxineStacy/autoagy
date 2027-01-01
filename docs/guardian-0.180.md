@@ -2,7 +2,7 @@
 
 ## 轮次、授权与裁决
 
-[原生 Hook](https://antigravity.google/docs/hooks/) 由 [hooks.json](../plugin/hooks.json) 注册。AGY CLI 1.6.6 在原生事件表中忽略 UserPromptSubmit。PreInvocation 和 PostToolUse 与 PreToolUse 共用[根会话状态](../plugin/lib/context.mjs)。普通请求由 GNU timeout 限时 105 秒，嵌套调查限时 4 秒。PreToolUse 放行只返回空 JSON 对象，AGY 继续执行自身权限检查。
+[原生 Hook](https://antigravity.google/docs/hooks/) 由 [hooks.json](../plugin/hooks.json) 注册。AGY CLI 1.6.6 在原生事件表中忽略 UserPromptSubmit。PreInvocation 和 PostToolUse 与 PreToolUse 共用[根会话状态](../plugin/lib/context.mjs)。普通请求由 GNU timeout 限时 105 秒，嵌套调查限时 8 秒。PreToolUse 放行只返回空 JSON 对象，AGY 继续执行自身权限检查。
 
 [标准熔断策略](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/ext/guardian-reviewer/src/circuit_breaker.rs) 在单轮内连续 3 次政策拒绝或最近 50 次审核累计 10 次拒绝时触发。完成的非拒绝审核与缓存命中清零连续次数并进入窗口。免审不计数。触发后阻止后续工具，PreInvocation 通过 terminationBehavior 和 injectSteps 结束本轮。已启动的外部工作无法由此撤回。新用户轮次清空两项计数。
 
@@ -10,11 +10,27 @@
 
 [审核流程](../plugin/lib/review.mjs) 的总预算为 90 秒，解析错误或审核期间授权更新可触发重审，合计最多三次。撤回授权会阻止旧批准生效。最后一次尝试的调查回执才能支持放行。[上游配置](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/core/src/guardian/review.rs) 按模型选择可选阈值。AGY 未提供同一模型目录，适配器从启动环境读取 `AUTOAGY_DENY_THRESHOLD_BASIS_POINTS`。未设置时使用 outcome。设置为 0 到 10000 的整数时，审核员返回 0 到 100 的整数 p_deny。按 [assessment.rs](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/ext/guardian-reviewer/src/assessment.rs) 在 `p_deny * 100 >= 阈值` 时拒绝。无效配置阻止需要审核的请求。
 
+## 调用与审核动作
+
+[调用入口](../plugin/lib/tool-call.mjs)参考固定版本的 [ToolCall](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/core/src/tools/router.rs#L56-L65)、[ToolPayload](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/tools/src/tool_payload.rs#L7-L11)、[GuardianApprovalRequest](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/ext/guardian-reviewer/src/approval_request.rs#L19-L89)和[动作序列化](https://github.com/openai/codex/blob/cc8ab2ea5654c15673ca3095fee461c88429a0c3/codex-rs/ext/guardian-reviewer/src/approval_request_json.rs#L118-L239)。AGY 提供对象参数。插件保留原始工具名、调用编号及完整参数，送审时统一脱敏。派生的 approvalAction 提供分类和对应字段，toolCall 放在最后。未提供的终端、连接器和环境信息不补猜测值。
+
+| 动作 | AGY 入口及边界 |
+| --- | --- |
+| native_tool_call | 原生读、搜索目录、协调与其他工具。未识别调用保留全部参数并转审。 |
+| exec_command | run_command 保留命令原文和工作目录。字面网络地址仅供核对目的地。 |
+| write_stdin | manage_task 的 send_input 和 send_command_input 按根会话、当前会话及完整任务号关联来源。后台描述只作描述，缺失来源留空。 |
+| apply_patch | 写入、单处和多处编辑及替换保留目标，正文由原始参数承载。 |
+| network_access | URL 与搜索提案保留目的地和查询范围。仅记录显式端口。插件不能观测宿主未提供的网络事件。 |
+| mcp_tool_call | 直接调用、资源操作和动态 MCP 名称保留服务、工具及参数证据，不能凭只读提示免审。 |
+| request_permissions | 记录请求的资源、权限范围和理由。附加权限也随对应动作送审。 |
+
+参数冲突和缺失先在入口拒绝。合法调用由[豁免分类](../plugin/lib/exemptions.mjs)决定是否需要审核。模型批准仍需通过证据、目标及授权复查，最终由 AGY 自身实施权限。调查缺少回执或回执不匹配时拒绝。configured_deny_without_receipt 仅表示流中有配置拒绝提示且未找到回执，不能由此确定 Hook 加载顺序。零用量错误与未报告用量的错误分开记录，均不能据此推断费用。
+
 ## 长历史与收件校验
 
 [历史解析](../plugin/lib/history.mjs) 优先使用同一会话的 `transcript_full.jsonl`。完整用户请求中的截断提示可以是引用。首轮附带的设置和元数据不授予权限。完整日志的用户请求若缺少结束标签，插件只在同一原生步骤已有核实过的原文、且可见前缀未经脱敏改写并匹配原文时恢复该消息。无法核实的缺失会阻止执行。
 
-[传输模块](../plugin/lib/transport.mjs) 按最新请求、历史、权限、待审动作的顺序提交证据。AGY 1.6.7 实测会截短过大的单条输入。插件以 180,000 UTF-8 字节为单段预算，在字符边界分段，不限制历史总长度。短输入只需一轮。长输入在同一个独立审核会话中顺序提交，前几轮只确认收件，最后一轮给出唯一裁决。所有分段共享同一次尝试的时限。普通允许、拒绝和评分结果都必须包含完整的 `receipts` 数组。只有完整送达、前段回执与原生步骤都通过校验且进程成功结束时，末轮纯 JSON 语法错误才可触发解析重试。
+[传输模块](../plugin/lib/transport.mjs) 按最新请求、历史、权限、待审动作的顺序提交证据。AGY 1.6.7 实测会截短过大的单条输入。插件以 180,000 UTF-8 字节为单段预算，在字符边界分段，不限制历史总长度。短输入只需一轮。长输入在同一个独立审核会话中顺序提交，前几轮只确认收件，最后一轮给出唯一裁决。所有分段共享同一次尝试的时限。普通允许、拒绝和评分结果都必须包含完整的 `receipts` 数组。每段只回传本段两个十六进制值。末段标记绑定完整有序输入。协议、步骤和进程检查通过后，标记抄错或末轮解析错误可在原有预算内重试。空白包、提前裁决及相互冲突的回复直接失败。
 
 插件将每段与本次审核会话的完整记录逐字比对，并核验模型返回的随机首尾标记、顺序和原生步骤编号。审核记录不可用、缺段、错误回执或取消都不能形成批准，也不算政策拒绝。多轮会增加耗时和订阅用量。插件保留宿主的上下文管理，不按字节数推断模型窗口压力。回执能核实收件，无法证明宿主压缩后每一项细节都仍在模型窗口内。
 

@@ -29,10 +29,10 @@ test('closed graphs reject unbound states, unreachable terminals, traps and tran
   assert.throws(() => session.next('investigating', 'result'));
   assert.throws(() => session.next('prompted', 'result'));
   assert.equal(session.next('prompted', 'error_message'), 'prompted');
-  assert.equal(session.next('answering', 'error_message'), 'prompted');
+  assert.equal(session.next('answering', 'error_message'), 'recovering');
   assert.equal(session.next('investigating', 'error_message'), 'investigating');
   assert.throws(() => session.next('waiting', 'error_message'));
-  assert.throws(() => readStep.next('requested', 'DONE'));
+  assert.equal(readStep.next('requested', 'DONE'), 'searched');
   assert.equal(hook.next('reviewing', 'cancelled'), 'cancelled');
   assert.equal(retryable({ kind: 'StaleAuthorization' }), true);
   assert.equal(retryable({ kind: 'Parse' }), true);
@@ -56,6 +56,30 @@ function fixture(t) {
   const step = (state, extra = {}) => ({ step_index: event.stepIdx, state, tool_name: 'read_file',
     tool_info: { name: 'read_file', parameters: { ...event.toolCall.args }, ...extra } });
   return { home, env, file, dir, event, root, observed, counts, reads, step };
+}
+
+for (const limit of ['size', 'depth']) {
+  test('nested investigation enforces the action budget before a receipt / ' + limit, async t => {
+    const {home, env, event, dir} = fixture(t);
+    for (const [key, value] of Object.entries(env)) {
+      const previous = process.env[key];
+      t.after(() => {
+        if (previous === undefined) delete process.env[key];
+        else process.env[key] = previous;
+      });
+      process.env[key] = value;
+    }
+    const extra = limit === 'size' ? '文'.repeat(45000) : Array.from({length: 50}).reduce(v => [v], 1);
+    const proposal = { ...event, toolCall: { ...event.toolCall, args: { ...event.toolCall.args, toolSummary: extra } } };
+    const blocked = await nativeHook(proposal, {home});
+    assert.equal(blocked.kind, 'deny');
+    assert.deepEqual(fs.readdirSync(dir), []);
+    assert.doesNotMatch(blocked.reason, /LOCAL/);
+    const normal = await nativeHook({ ...event, lastUserInput: 'x'.repeat(150000) }, {home});
+    assert.equal(normal.kind, 'deny');
+    assert.match(normal.reason, /LOCAL/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, String(event.stepIdx)))).kind, 'file');
+  });
 }
 
 test('reviewer never passes through a native tool and only returns confirmed local observations', async t => {
@@ -242,4 +266,97 @@ test('root home gives guidance before private-path filtering without touching /r
   assert.equal(receipt.kind, 'withheld');
   assert.match(result.reason, /read_file.*list_dir.*cd \/absolute\/subdir/);
   assert.doesNotMatch(result.reason, /\/root/);
+});
+
+test('all state/event pairs reject edges outside their graph', () => {
+  const graphs = [hook, attempts, guard, session, readStep, frame, flow];
+  const alphabet = new Set(graphs.flatMap(graph => Object.values(graph.rows).flatMap(row => Object.keys(row))));
+  for (const graph of graphs) {
+    for (const [state, row] of Object.entries(graph.rows)) {
+      for (const event of alphabet) {
+        if (Object.hasOwn(row, event)) assert.equal(graph.next(state, event), row[event]);
+        else assert.throws(() => graph.next(state, event), /Illegal transition/);
+      }
+    }
+  }
+});
+
+test('private and binary reads and nested writes never return file contents or change the target', t => {
+  const { event, home, file, env, dir } = fixture(t);
+  const log = path.join(home, '.gemini/autoagy/logs/decisions.jsonl');
+  const key = path.join(home, '.ssh/id_rsa');
+  for (const Path of [log, key, file]) {
+    fs.mkdirSync(path.dirname(Path), { recursive: true });
+    fs.writeFileSync(Path, Path === file ? 'fixture\0binary' : 'fixture'.repeat(400000));
+    event.stepIdx++;
+    const report = inspect({ ...event, toolCall: { name: 'read_file', args: { Path } } }, home, env);
+    assert.match(report.reason, /withheld/);
+    assert.doesNotMatch(report.reason, /fixture/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, String(event.stepIdx)))).kind, 'withheld');
+  }
+  for (const name of ['write_file', 'edit_file']) {
+    event.stepIdx++;
+    const call = { name, args: { Path: file, Content: 'changed' } };
+    assert.equal(inspect({ ...event, toolCall: call }, home, env).kind, 'reject');
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), 'fixture\0binary');
+});
+
+test('large inspections withhold whole observations but allow verified small line ranges', t => {
+  const { home, env, file, event, dir } = fixture(t);
+  fs.writeFileSync(file, 'header\n' + '例'.repeat(100000));
+  const read = args => inspect({ ...event, stepIdx: ++event.stepIdx, toolCall: { name: 'read_file', args: { Path: file, ...args } } }, home, env);
+  assert.match(read({}).reason, /withheld/);
+  assert.match(read({ StartLine: 1, EndLine: 1 }).reason, /header/);
+  const receipt = JSON.parse(fs.readFileSync(path.join(dir, String(event.stepIdx))));
+  assert.equal(verifyInspection({ toolCall: { name: 'run_command', args: { CommandLine: 'sh ' + file } } }, [receipt]), 'missing');
+  fs.appendFileSync(file, '\npassword=sample');
+  assert.match(read({ EndLine: 1 }).reason, /withheld/);
+  fs.truncateSync(file, 256 * 1024 * 1024);
+  assert.match(read({ EndLine: 1 }).reason, /withheld/);
+});
+
+test('a terminal-only update must prove the exact nested hook refusal', t => {
+  const { reads, step, event, home, env } = fixture(t);
+  const error = message => step('ERROR', { error: { message } });
+  assert.throws(() => reads.track(error('invented')));
+  const reply = inspect(event, home, env);
+  assert.throws(() => reads.track(step('DONE', { output: 'native' })));
+  assert.throws(() => reads.track(error('different refusal')));
+  reads.track(error('tool call denied by pre-tool hook: ' + reply.reason));
+  reads.complete();
+});
+
+test('search completion requires an absent or null error with a matching receipt', t => {
+  for (const error of ['', false, 0, {}, undefined, null]) {
+    const { event, home, env, reads, observed } = fixture(t);
+    const args = { query: 'sample guard' };
+    env.AUTOAGY_SEARCH_TERMS = 'sample guard';
+    event.toolCall = { id: 'search', name: 'search_web', args };
+    assert.equal(inspect(event, home, env).kind, 'search');
+    const update = state => reads.track({ step_index: event.stepIdx, state, tool_name: 'search_web',
+      tool_info: { name: 'search_web', parameters: args, ...(state === 'DONE' && { error, output: 'sample' }) } });
+    update('ACTIVE');
+    if (error == null) {
+      update('DONE');
+      reads.complete();
+      assert.equal(observed.length, 1);
+    } else {
+      assert.throws(() => update('DONE'), { stage: 'transport:investigation' });
+      assert.equal(observed.length, 0);
+      assert.throws(reads.complete, { stage: 'transport:investigation' });
+    }
+  }
+});
+
+test('a substituted investigation receipt cannot become approval evidence', t => {
+  const { reads, step, event, home, env, dir, observed } = fixture(t);
+  const reply = inspect(event,home,env);
+  const file = path.join(dir,String(event.stepIdx));
+  reads.track(step('ACTIVE'));
+  const receipt = JSON.parse(fs.readFileSync(file));
+  fs.writeFileSync(file,JSON.stringify({...receipt,stamp:'made-up'}));
+  assert.throws(()=>reads.track(step('ERROR',{error:{message:'tool call denied by pre-tool hook: '+reply.reason}})),
+    {stage:'transport:investigation'});
+  assert.equal(observed.length,0);
 });

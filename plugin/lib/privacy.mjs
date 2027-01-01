@@ -8,7 +8,8 @@ const credential = /^(?:(?:.*[_.-])?tokens?\.json$|auth\.json$|oauth.*\.json$|cl
 const tokenSource = /^token\.(?:[cm]?[jt]s|[jt]sx|py|go|rs)$/i;
 export const sensitive = name => protectedStore.test(name) || credential.test(name) ||
   (sensitiveStem.test(name) && !tokenSource.test(name));
-export const privatePath = file => file.split('/').some(sensitive) || /(?:^|\/)(?:keyrings|\.mozilla|\.pki|\.password-store|\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.gemini|\.codex|\.agents|\.config|\.docker|(?:[^/]*\.)?env(?:\..*)?|\.npmrc|\.netrc|\.pgpass|\.git-credentials|id_(?:rsa|ecdsa|ed25519|dsa)|auth\.json|[^/]*\.(?:pem|key|p12|pfx|kdbx))(\/|$)/i.test(file) ||
+export const privateStore = name => /^(?:keyrings|\.mozilla|\.pki|\.password-store)$/i.test(name);
+export const privatePath = file => file.split('/').some(name => privateStore(name) || sensitive(name)) || /(?:^|\/)(?:\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.gemini|\.codex|\.agents|\.config|\.docker|(?:[^/]*\.)?env(?:\..*)?|\.npmrc|\.netrc|\.pgpass|\.git-credentials|id_(?:rsa|ecdsa|ed25519|dsa)|auth\.json|[^/]*\.(?:pem|key|p12|pfx|kdbx))(\/|$)/i.test(file) ||
   /^\/(?:proc|dev|sys|run|boot|root|var\/lib|etc\/(?:shadow-?|gshadow-?|ssl\/private))(?:\/|$)/.test(file);
 
 // The value of a structured credential may have no recognizable prefix.

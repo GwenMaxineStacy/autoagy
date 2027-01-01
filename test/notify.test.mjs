@@ -75,17 +75,26 @@ function fakeAgyEnv(t, sequence) {
     "const id = 'review-' + index;",
     "const dir = process.env.HOME + '/.gemini/antigravity-cli/brain/' + id + '/.system_generated/logs';",
     "fs.mkdirSync(dir, { recursive: true });",
-    "const send = obj => console.log(JSON.stringify(obj));",
+    "let responseIndex = 1;",
+    "const send = obj => {",
+    "  if (obj.result) {",
+    "    fs.appendFileSync(dir + '/transcript_full.jsonl', JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', step_index: responseIndex, content: obj.result.response }) + '\\n');",
+    "    responseIndex += 2;",
+    "  }",
+    "  console.log(JSON.stringify(obj));",
+    "};",
     "send({ event: 'init', conversation_id: id, init: { agent: 'autoagy-guardian', model: 'gemini-helium-low', tools: [], permission_mode: 'request-review' } });",
-    'const receipts = [];',
+    'const nonces = [];',
     'for (const [i, content] of messages.entries()) {',
     "  fs.appendFileSync(dir + '/transcript_full.jsonl', JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: i * 2, content: '<USER_REQUEST>\\n' + content + '\\n</USER_REQUEST>' }) + '\\n');",
     "  send({ event: 'step_update', step_update: { conversation_id: id, step_index: i * 2, state: 'DONE', step_type: 'user_input' } });",
     "  send({ event: 'step_update', step_update: { conversation_id: id, step_index: i * 2 + 1, state: 'DONE', step_type: 'agent_response' } });",
     "  const pair = [...content.matchAll(/^(?:BEGIN|END) ([a-f0-9]+)$/gm)].map(m => m[1]);",
-    '  receipts.push(...pair);',
+    '  nonces.push(...pair);',
+    '  const receipts = pair;',
     '  if (i < messages.length - 1) {',
-    "    if (mode === 'cross-conflict' || mode === 'cross-dup' || mode === 'cross-early') {",
+    "    if (mode === 'blank') send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', response: '  ' } });",
+    "    else if (mode === 'cross-conflict' || mode === 'cross-dup' || mode === 'cross-early') {",
     "      if (i === 0) send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 5 }, response: JSON.stringify({ receipts: ['deadbeef', 'cafebabe'] }) } });",
     "      else if (mode === 'cross-early') send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 5 }, response: JSON.stringify({ receipts: pair, outcome: 'allow' }) } });",
     "      else send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 5 }, response: JSON.stringify({ receipts: pair }) } });",
@@ -94,7 +103,7 @@ function fakeAgyEnv(t, sequence) {
     '    }',
     '    continue;',
     '  }',
-    "  fs.appendFileSync(process.env.HOME + '/nonces', JSON.stringify(receipts) + '\\n');",
+    "  fs.appendFileSync(process.env.HOME + '/nonces', JSON.stringify(nonces) + '\\n');",
     "  if (mode === 'bad-receipt') {",
     "    send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 10 }, response: JSON.stringify({ receipts: ['deadbeef', 'cafebabe'], outcome: 'allow' }) } });",
     "  } else if (mode === 'empty-final') {",
@@ -107,7 +116,7 @@ function fakeAgyEnv(t, sequence) {
     "    send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 10 }, response: '{\"receipts\":[],' + JSON.stringify({ receipts, outcome: 'allow' }).slice(1) } });",
     "  } else if (mode === 'cross-early') {",
     "    send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 10 }, response: JSON.stringify({ receipts, outcome: 'allow' }) } });",
-    "  } else if (mode === 'allow') {",
+    "  } else if (mode === 'allow' || mode === 'blank') {",
     "    send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 10 }, response: JSON.stringify({ receipts, outcome: 'allow' }) } });",
     "  } else if (mode === 'deny') {",
     "    send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 10 }, response: JSON.stringify({ receipts, outcome: 'deny', risk_level: 'high', user_authorization: 'low', rationale: " + JSON.stringify('Blocked ' + UNIQUE_RATIONALE_MARKER + ' sk-1234567890abcdef123456 ' + PLACEHOLDER_WEBHOOK) + " }) } });",
@@ -177,6 +186,9 @@ test('validDiscordWebhookUrl and loadDiscordWebhookUrl enforce strict Discord HT
   writeWebhookConfig(home, { discordWebhookUrl: '' });
   assert.equal(loadDiscordWebhookUrl(home), null);
   writeWebhookConfig(home, { discordWebhookUrl: PLACEHOLDER_WEBHOOK + '?thread_id=123' });
+  assert.equal(loadDiscordWebhookUrl(home), null);
+
+  writeWebhookConfig(home, { discordWebhookUrl: PLACEHOLDER_WEBHOOK }, 0o660);
   assert.equal(loadDiscordWebhookUrl(home), null);
 
   // World-writable config.json must be rejected.
@@ -352,8 +364,8 @@ test('local mock server receives exactly 1 template alert on 3 consecutive polic
 
 test('cross-packet protocol violations and empty {} final responses fail closed without receipt-exhausted alerts', async t => {
   const { endpoint, received } = await startMockDiscord(t);
-  for (const mode of ['cross-conflict', 'cross-dup', 'cross-early']) {
-    const { home, event, requests } = fakeAgyEnv(t, [mode, 'allow']);
+  for (const mode of ['cross-conflict', 'cross-dup', 'cross-early', 'blank']) {
+    const { home, event, requests } = fakeAgyEnv(t, mode === 'blank' ? [mode, mode, mode] : [mode, 'allow']);
     writeWebhookConfig(home, { discordWebhookUrl: PLACEHOLDER_WEBHOOK });
     const conv = 'multi-' + mode;
     const txDir = path.join(home, '.gemini/antigravity-cli/brain', conv, '.system_generated/logs');
@@ -388,6 +400,12 @@ test('non-trigger conditions send 0 alerts: 2nd-attempt recovery, mixed parse+re
   const recovered = fakeAgyEnv(t, ['bad-receipt', 'allow']);
   writeWebhookConfig(recovered.home, { discordWebhookUrl: PLACEHOLDER_WEBHOOK });
   assert.deepEqual(await nativeHook(recovered.event, { home: recovered.home, notify: { endpoint, timeoutMs: 2000 } }), { kind: 'pass' });
+  assert.equal(received.length, 0);
+
+  const third = fakeAgyEnv(t, ['bad-receipt', 'bad-receipt', 'allow']);
+  writeWebhookConfig(third.home, { discordWebhookUrl: PLACEHOLDER_WEBHOOK });
+  assert.deepEqual(await nativeHook(third.event, { home: third.home, notify: { endpoint, timeoutMs: 2000 } }), { kind: 'pass' });
+  assert.equal(readAllDecisions(path.join(third.home, '.gemini/autoagy')).at(-1).attempts, 3);
   assert.equal(received.length, 0);
 
   const mixed = fakeAgyEnv(t, ['parse-error', 'bad-receipt', 'bad-receipt']);

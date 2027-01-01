@@ -18,16 +18,16 @@ function fixture(t) {
 
 test('local coordination has a closed list of actions and checks input presence', t => {
   const { scope } = fixture(t);
-  for (const name of ['ask_question', 'update_steps']) assert.equal(scope(name, {}), 'exempt');
-  for (const name of ['ask_permission', 'ask_custom_permission']) assert.equal(scope(name, {}), 'review');
+  for (const name of ['ask_question', 'update_steps']) assert.equal(scope(name, {}), 'reject');
+  for (const name of ['ask_permission', 'ask_custom_permission']) assert.equal(scope(name, {}), 'reject');
   for (const Action of ['list', 'status']) {
-    assert.equal(scope('manage_task', { Action }), 'exempt');
-    for (const Input of ['', false, 'y']) assert.equal(scope('manage_task', { Action, Input }), 'review');
+    assert.equal(scope('manage_task', { Action, TaskId:'abc' }), 'exempt');
+    for (const Input of ['', false, 'y']) assert.equal(scope('manage_task', { Action, TaskId:'abc', Input }), 'reject');
   }
-  for (const Action of ['kill', 'send_input', 'unknown', '']) assert.equal(scope('manage_task', { Action }), 'review');
+  for (const Action of ['kill', 'send_input', 'unknown', '']) assert.equal(scope('manage_task', { Action }), 'reject');
   assert.equal(scope('manage_subagents', { Action: 'list' }), 'exempt');
   assert.equal(scope('manage_subagents', { Action: 'kill' }), 'review');
-  for (const name of ['call_mcp_tool', 'read_url_content', 'search_web', 'send_command_input']) assert.equal(scope(name, {}), 'review');
+  for (const name of ['call_mcp_tool', 'read_url_content', 'search_web', 'send_command_input']) assert.equal(scope(name, {}), 'reject');
 });
 
 test('explicit paths, workspace containment, sensitive names and aliases', t => {
@@ -42,7 +42,7 @@ test('explicit paths, workspace containment, sensitive names and aliases', t => 
   assert.equal(write(path.join(home, 'work-other', 'notes')), 'review');
   fs.symlinkSync(home, path.join(cwd, 'alias'));
   fs.linkSync(path.join(cwd, 'notes'), path.join(cwd, 'hard'));
-  assert.equal(scope('grep_search', { SearchPath: cwd }), 'review');
+  assert.equal(scope('grep_search', { SearchPath: cwd, Query: 'alpha' }), 'review');
   for (const Path of ['alias/out', 'hard', '../out', 'a/../b', '.env.production', '.ssh/id_rsa', '.aws/credentials',
     'hooks.json', 'mcp_config.json', 'plugin.json', '.git/config', '.vscode/tasks.json', '.agents/foo', '.gemini/config',
     'key.pem', 'id_ed25519', 'service-account.json', '/etc/profile', '/proc/self/environ']) {
@@ -78,7 +78,7 @@ test('repository searches skip git metadata, but stop on credentials and hidden 
   const { cwd, scope } = fixture(t);
   execFileSync('git', ['init', '--quiet', cwd]);
   for (const name of ['.gitignore', '.editorconfig', 'tokens.mjs']) fs.writeFileSync(path.join(cwd, name), 'alpha');
-  const search = name => scope(name, { SearchPath: cwd, Query: 'alpha' });
+  const search = name => scope(name, { SearchPath: cwd, Query: 'alpha', Pattern: '*' });
   for (const name of ['grep_search', 'find_by_name', 'search_files', 'list_files']) assert.equal(search(name), 'exempt');
   assert.equal(scope('read_file', { Path: 'tokens.mjs' }), 'exempt');
   assert.equal(scope('write_file', { Path: 'tokens.mjs', Content: 'new' }), 'exempt');
@@ -92,8 +92,8 @@ test('repository searches skip git metadata, but stop on credentials and hidden 
     assert.equal(scope('run_command', { CommandLine: 'cat "' + item + '"' }), 'review', item);
     fs.unlinkSync(target);
   }
-  assert.equal(scope('grep_search', { SearchPath: cwd, IncludeHidden: true }), 'review');
-  assert.equal(scope('find_by_name', { SearchDirectory: path.join(cwd, '.git') }), 'review');
+  assert.equal(scope('grep_search', { SearchPath: cwd, Query: 'alpha', IncludeHidden: true }), 'review');
+  assert.equal(scope('find_by_name', { SearchDirectory: path.join(cwd, '.git'), Pattern: '*' }), 'review');
 });
 
 test('hidden workspace container is allowed, hidden files and credential stores stay protected', t => {
@@ -105,9 +105,10 @@ test('hidden workspace container is allowed, hidden files and credential stores 
   assert.equal(scope('run_command', { CommandLine: 'pwd' }, context), 'exempt');
   assert.equal(scope('read_file', { Path: 'tokens.mjs' }, context), 'exempt');
   for (const name of ['multi_replace_file_content', 'replace_file_content', 'sed_file']) {
-    assert.equal(scope(name, { TargetFile: 'tokens.mjs', ReplacementChunks: [{ TargetContent: 'a', ReplacementContent: 'b' }] }, context), 'exempt');
-    assert.equal(scope(name, { TargetFile: '.git/config' }, context), 'review');
-    assert.equal(scope(name, { TargetFile: 'tokens.mjs', Path: '.env' }, context), 'review');
+    assert.equal(scope(name, { TargetFile: 'tokens.mjs', ReplacementChunks: [{ TargetContent: 'a', ReplacementContent: 'b' }] }, context),
+      name === 'sed_file' ? 'review' : 'exempt');
+    assert.equal(scope(name, { TargetFile: '.git/config', ReplacementChunks:[{TargetContent:'a',ReplacementContent:'b'}] }, context), 'review');
+    assert.equal(scope(name, { TargetFile: 'tokens.mjs', Path: '.env' }, context), 'reject');
   }
   const secret = path.join(home, '.ssh', 'repo');
   fs.mkdirSync(secret, { recursive: true });
@@ -135,7 +136,8 @@ test('optional absent permission values do not force re-review', t => {
   const { scope } = fixture(t);
   for (const value of [null, undefined]) {
     assert.equal(forced({ sandboxPermissions: value, retryReason: value, toolCall: { args: { BypassSandbox: value } } }), false);
-    assert.equal(scope('run_command', { CommandLine: 'pwd', BypassSandbox: value }, { sandboxPermissions: value }), 'exempt');
+    assert.equal(scope('run_command', { CommandLine: 'pwd' }, { sandboxPermissions: value }), 'exempt');
+    assert.equal(scope('run_command', { CommandLine: 'pwd', BypassSandbox: value }, { sandboxPermissions: value }), 'reject');
   }
 });
 
@@ -151,14 +153,14 @@ test('recursive CLI searches account for .git files, directories and nested meta
       assert.equal(run(line), 'review', line);
     assert.equal(run('cat src/.git'), 'review');
     assert.equal(run('rg alpha .'), 'exempt');
-    assert.equal(scope('grep_search', { SearchPath: cwd }), 'exempt');
+    assert.equal(scope('grep_search', { SearchPath: cwd, Query: 'alpha' }), 'exempt');
     fs.rmSync(git, { recursive: true });
   }
   assert.equal(run('grep -r alpha .'), 'exempt');
   assert.equal(run('find .'), 'exempt');
   fs.mkdirSync(path.join(cwd, 'node_modules'));
   fs.writeFileSync(path.join(cwd, 'node_modules/.env'), 'fixture');
-  assert.equal(scope('grep_search', { SearchPath: cwd }), 'review');
+  assert.equal(scope('grep_search', { SearchPath: cwd, Query: 'alpha' }), 'review');
   assert.equal(run('grep -r alpha .'), 'review');
   assert.equal(run('find .'), 'review');
 });
@@ -209,7 +211,7 @@ test('node_modules is scanned unless a Git ignore rule unambiguously excludes it
     ['node_modules/', 'exempt'], ['/node_modules/','exempt']]) {
     fs.writeFileSync(ignore, rule);
     assert.equal(run('rg dummy .'), expected, rule);
-    assert.equal(scope('grep_search', { SearchPath: cwd }), expected, rule);
+    assert.equal(scope('grep_search', { SearchPath: cwd, Query: 'alpha' }), expected, rule);
     assert.equal(run('rg dummy node_modules'), 'review');
   }
 });
@@ -271,7 +273,7 @@ test('credential names block direct access and recursive searches, exact token s
     const expected = credentials.includes(Path) ? 'review' : 'exempt';
     for (const [name, args] of [
       ['read_file', { Path }], ['write_file', { Path, Content: 'data' }],
-      ['run_command', { CommandLine: 'cat ' + Path }], ['grep_search', { SearchPath: cwd }],
+      ['run_command', { CommandLine: 'cat ' + Path }], ['grep_search', { SearchPath: cwd, Query: 'alpha' }],
       ['run_command', { CommandLine: 'rg synthetic .' }],
     ]) assert.equal(scope(name, args), expected, name + ' ' + Path);
     fs.unlinkSync(file);
@@ -290,7 +292,7 @@ test('search honors possible ignore overrides above and inside a repository', t 
     const file = path.join(dir, name);
     fs.writeFileSync(file, '!node_modules/\n');
     assert.equal(run(), 'review', file);
-    assert.equal(scope('grep_search', { SearchPath: cwd }), 'review', file);
+    assert.equal(scope('grep_search', { SearchPath: cwd, Query: 'alpha' }), 'review', file);
     fs.unlinkSync(file);
     fs.symlinkSync('missing', file);
     assert.equal(run(), 'review', file);
@@ -431,4 +433,56 @@ test('edit_file supports multi-edit Edits arrays while rejecting malformed or mu
     assert.equal(decision.kind, 'reject', JSON.stringify(args));
     assert.match(decision.reason, /Incomplete file operation\./);
   }
+});
+
+test('checksum lists and malformed workspace metadata cannot get literal exemptions', t => {
+  const { scope } = fixture(t);
+  for (const bin of ['sha256sum', 'sha1sum', 'md5sum']) {
+    assert.equal(scope('run_command', { CommandLine: bin + ' notes' }), 'exempt');
+    assert.equal(scope('run_command', { CommandLine: bin + ' -c notes' }), 'review');
+  }
+  assert.equal(scope('read_file', { Path: 'notes' }, { workspacePaths: {} }), 'reject');
+});
+
+test('repository-controlled Git helpers and configuration indirection require review', t => {
+  const { scope, cwd } = fixture(t);
+  const git = path.join(cwd, '.git');
+  fs.mkdirSync(git);
+  const run = CommandLine => scope('run_command', { CommandLine });
+  for (const config of ['[core]\nfsmonitor = helper','[diff]\nexternal = helper','[include]\npath = other',
+    '[filter "x"]\nclean = helper','[diff "driver"]\ntextconv = helper','[core]\nhooksPath = hooks']) {
+    fs.writeFileSync(path.join(git, 'config'), config);
+    for (const line of ['git status', 'git diff', 'git log', 'pwd && git show']) assert.equal(run(line), 'review', line);
+  }
+  fs.writeFileSync(path.join(git, 'config'), '[core]\nrepositoryformatversion = 0\nfilemode = true\nbare = false\n');
+  assert.equal(run('git status'), 'exempt');
+  fs.writeFileSync(path.join(git, 'config.worktree'), '');
+  assert.equal(run('git status'), 'review');
+  assert.equal(run('git --version'), 'exempt');
+});
+
+for (const parent of ['.mozilla', '.pki', '.password-store', 'keyrings', 'KeyRings'])
+  test('private workspace ancestor always needs review: ' + parent, t => {
+    const { home, scope } = fixture(t);
+    const cwd = path.join(home, parent, 'work');
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.writeFileSync(path.join(cwd, 'notes'), 'sample');
+    const context = { cwd, workspacePaths: [cwd] };
+    for (const [name, args] of [
+      ['read_file', { Path: 'notes' }], ['list_dir', { DirectoryPath: cwd }],
+      ['write_file', { Path: 'out', Content: 'x' }], ['run_command', { CommandLine: 'cat notes' }],
+      ['grep_search', { SearchPath: cwd, Query: 'sample' }],
+    ]) assert.equal(scope(name, args, context), 'review', name);
+  });
+
+test('recursive search cannot exempt a keyrings subtree', t => {
+  const { cwd, scope } = fixture(t);
+  const search = () => scope('find_by_name', { SearchDirectory: cwd, Pattern: '*.txt' });
+  const ordinary = path.join(cwd, 'keyrings-demo');
+  fs.mkdirSync(ordinary);
+  fs.writeFileSync(path.join(ordinary, 'fixture.txt'), 'sample');
+  assert.equal(search(), 'exempt');
+  fs.renameSync(ordinary, path.join(cwd, 'keyrings'));
+  assert.equal(search(), 'review');
+  assert.equal(scope('read_file', { Path: 'notes' }), 'exempt');
 });

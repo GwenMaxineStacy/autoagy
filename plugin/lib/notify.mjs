@@ -59,7 +59,7 @@ export function loadDiscordWebhookUrl(home = os.homedir()) {
       const st = fs.fstatSync(fd);
       if (!st.isFile() || st.nlink !== 1 || st.size > MAX_CONFIG_BYTES) return null;
       if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return null;
-      if (st.mode & 0o002) return null;
+      if (st.mode & 0o022) return null;
       const parsed = JSON.parse(fs.readFileSync(fd, 'utf8'));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
       return validDiscordWebhookUrl(parsed.discordWebhookUrl);

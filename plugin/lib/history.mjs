@@ -12,10 +12,22 @@ const tags = /<\/?(USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b>?/g;
 const proofs = new WeakMap();
 const fingerprint = text => createHash('sha256').update(text).digest('hex');
 
-function framedText(content) {
+export function framedText(content, exact = false) {
+  // Native multiline requests can quote protocol tags inline. Keep these
+  // literal, but reject ambiguous second frames and forged trailer boundaries.
+  const multiline = /^\s*<USER_REQUEST>\r?\n/.exec(content);
+  let body;
+  if (exact && !multiline) incomplete();
+  if (multiline) {
+    const close = /\r?\n<\/USER_REQUEST>/.exec(content);
+    if (!close || close.index < multiline[0].length) incomplete();
+    body = content.slice(multiline[0].length, close.index);
+    if (/<USER_REQUEST>\r?\n|<\/USER_REQUEST>\s*<(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/.test(body)) incomplete();
+    content = content.slice(close.index + close[0].length);
+  }
   const parts = content.matchAll(tags);
   let end = 0;
-  let text;
+  let text = exact ? body : body?.trim();
   for (const open of parts) {
     if (content.slice(end, open.index).trim() || open[0] !== '<' + open[1] + '>' ||
         (text === undefined) !== (open[1] === 'USER_REQUEST')) incomplete();
@@ -78,6 +90,17 @@ export function readHistory(rows, conversationId, { full = false, previous = [] 
   return { messages, activity };
 }
 
+// Only an internally refreshed request can refer to a verified redacted
+// quote by object identity. Caller-provided text still needs the raw proof.
+const refreshed = new WeakMap();
+export function refreshRootInput(event) {
+  const row = event.reviewContext.rootUserMessages.at(-1);
+  event.lastUserInput = row?.text;
+  const proof = proofs.get(row);
+  if (proof?.full && proof.quote && proof.id === event.rootConversationId &&
+      event.conversationId === proof.id) refreshed.set(event, row);
+}
+
 // AGY owns compaction. Always pass the complete verified history to transport.
 export function historyView(event) {
   const context = event.reviewContext;
@@ -90,7 +113,7 @@ export function historyView(event) {
       ? context?.rootUserMessages : context?.delegationMessages;
     const row = source?.at(-1);
     if (!confirmed.has(text) || !Number.isSafeInteger(row?.at) || row.text !== text ||
-        (text.includes('[REDACTED]') && proofs.get(row)?.quote !== fingerprint(raw))) incomplete();
+        (text.includes('[REDACTED]') && refreshed.get(event) !== row && proofs.get(row)?.quote !== fingerprint(raw))) incomplete();
   }
   for (const rows of [context?.rootUserMessages, context?.delegationMessages, context?.withdrawals]) {
     for (const row of rows ?? []) {

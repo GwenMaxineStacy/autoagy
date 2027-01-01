@@ -149,20 +149,47 @@ test('oversized event fails before hashing or invoking reviewer', async t => {
   assert.equal(calls(), 0);
 });
 
-test('a target changed while validating a hit forces review and removes the old signature', async t => {
-  const { run, file, dir, reviewer, rows } = fixture(t);
-  await run();
-  const original = fs.lstatSync;
-  let fingerprints = 0;
-  t.mock.method(fs, 'lstatSync', function (target, opts) {
-    if (target === file && opts?.bigint && ++fingerprints === 2) fs.writeFileSync(file, 'new version');
-    return original(target, opts);
+for (const outcome of ['allow', 'deny']) {
+  test('target changed during a cache hit retires the old grant before re-review / ' + outcome, async t => {
+    const { run, file, dir, reviewer, rows } = fixture(t);
+    const folder = path.join(dir, 'approvals');
+    assert.equal((await run()).kind, 'pass');
+    const record = path.join(folder, fs.readdirSync(folder)[0]);
+    const entries = () => JSON.parse(fs.readFileSync(record, 'utf8')).entries;
+    const [old] = entries();
+    const original = fs.lstatSync;
+    let fingerprints = 0;
+    t.mock.method(fs, 'lstatSync', function (target, opts) {
+      if (target === file && opts?.bigint && ++fingerprints === 2) fs.writeFileSync(file, 'new version');
+      return original(target, opts);
+    });
+    const seen = [];
+    reviewer.review = async () => {
+      seen.push(fs.readdirSync(folder));
+      return { response: JSON.stringify({ outcome, rationale: 'changed' }) };
+    };
+    const expected = outcome === 'allow' ? 'pass' : 'deny';
+    assert.equal((await run()).kind, expected);
+    assert.deepEqual(seen, [[]]);
+    assert.equal(rows().at(-1).route, 'review');
+    if (outcome === 'allow') {
+      const fresh = entries();
+      assert.equal(fresh.length, 1);
+      assert.equal(fresh[0].key, old.key);
+      assert.notEqual(fresh[0].stamp, old.stamp);
+      assert.equal(fresh[0].step, 2);
+      assert.equal((await run()).kind, 'pass');
+      assert.equal(rows().at(-1).route, 'cache');
+      assert.equal(seen.length, 1);
+    } else {
+      assert.deepEqual(fs.readdirSync(folder), []);
+      assert.equal((await run()).kind, 'deny');
+      assert.equal(rows().at(-1).route, 'review');
+      assert.deepEqual(seen, [[], []]);
+      assert.deepEqual(fs.readdirSync(folder), []);
+    }
   });
-  reviewer.review = async () => ({ response: '{"outcome":"deny","rationale":"changed"}' });
-  assert.equal((await run()).kind, 'deny');
-  assert.equal(rows().at(-1).route, 'review');
-  assert.deepEqual(fs.readdirSync(path.join(dir, 'approvals')), []);
-});
+}
 
 test('lock recovery requires expiry and a dead owner, including legacy empty directories', async t => {
   const { dir, run, rows } = fixture(t);
