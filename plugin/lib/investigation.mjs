@@ -117,24 +117,32 @@ function matches(args, parameters) {
   return isDeepStrictEqual(expected, parameters);
 }
 
+function failInvestigation(message) {
+  throw Object.assign(Error(message), { stage: 'transport:investigation' });
+}
+
 export function investigation(dir, id, observed, counts) {
   const steps = new Map();
   function track(step) {
     const { step_index: index, state, tool_info: info } = step;
     if (!tools.has(step.tool_name) || info?.name !== step.tool_name ||
-        !Number.isSafeInteger(index) || index < 1) throw Error('Unexpected tool');
-    const next = readStep.next(steps.get(index) ?? readStep.start, state);
-    const receipt = JSON.parse(fs.readFileSync(path.join(dir, String(index)), 'utf8'));
-    if (receipt.name !== step.tool_name || receipt.id !== id || !matches(receipt.args, info.parameters)) throw Error('Unconfirmed tool');
+        !Number.isSafeInteger(index) || index < 1) failInvestigation('Unexpected tool');
+    let next;
+    try { next = readStep.next(steps.get(index) ?? readStep.start, state); }
+    catch { failInvestigation('Unexpected tool state'); }
+    let receipt;
+    try { receipt = JSON.parse(fs.readFileSync(path.join(dir, String(index)), 'utf8')); }
+    catch { failInvestigation('Missing receipt'); }
+    if (receipt.name !== step.tool_name || receipt.id !== id || !matches(receipt.args, info.parameters)) failInvestigation('Unconfirmed tool');
     if (readStep.terminal(next)) {
       if (receipt.kind === 'search') {
-        if (receipt.name !== 'search_web' || next !== 'searched' || info.error) throw Error('Unverified search');
+        if (receipt.name !== 'search_web' || next !== 'searched' || info.error) failInvestigation('Unverified search');
       } else if (next !== 'reported' || info.error?.message !== 'tool call denied by pre-tool hook: ' + receipt.reason || info.output != null) {
-        throw Error('Unverified inspection');
+        failInvestigation('Unverified inspection');
       }
       observed.push(receipt);
       counts[receipt.kind] = (counts[receipt.kind] ?? 0) + 1;
-    } else if (info.error || info.output) throw Error('Premature output');
+    } else if (info.error || info.output) failInvestigation('Premature output');
     steps.set(index, next);
   }
   function complete() {
@@ -142,12 +150,12 @@ export function investigation(dir, id, observed, counts) {
     const actual = fs.readdirSync(dir);
     if (expected.size !== actual.length || actual.some(file => !expected.has(file)) ||
         [...steps.values()].some(s => !readStep.terminal(s))) {
-      throw Error('Incomplete investigation');
+      failInvestigation('Incomplete investigation');
     }
   }
   function beforeResponse(index) {
     for (const [toolIndex, phase] of steps) {
-      if (index <= toolIndex || !readStep.terminal(phase)) throw Error('Answer overlaps inspection');
+      if (index <= toolIndex || !readStep.terminal(phase)) failInvestigation('Answer overlaps inspection');
     }
   }
   return { track, complete, beforeResponse };

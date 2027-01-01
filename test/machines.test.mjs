@@ -27,6 +27,11 @@ test('closed graphs reject unbound states, unreachable terminals, traps and tran
   }
   assert.throws(() => outcome('checking'));
   assert.throws(() => session.next('investigating', 'result'));
+  assert.throws(() => session.next('prompted', 'result'));
+  assert.equal(session.next('prompted', 'error_message'), 'prompted');
+  assert.equal(session.next('answering', 'error_message'), 'prompted');
+  assert.equal(session.next('investigating', 'error_message'), 'investigating');
+  assert.throws(() => session.next('waiting', 'error_message'));
   assert.throws(() => readStep.next('requested', 'DONE'));
   assert.equal(hook.next('reviewing', 'cancelled'), 'cancelled');
   assert.equal(retryable({ kind: 'StaleAuthorization' }), true);

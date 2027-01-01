@@ -119,6 +119,7 @@ function transaction(file, fn) {
 }
 
 function advance(state, action, fresh = false) {
+  const wasStopped = Boolean(state.stopped);
   let phase = flow.next(flow.start, fresh ? 'fresh' : state.stopped ? 'interrupted' : 'same');
   if (phase === 'active') phase = flow.next(phase, action);
   if (phase === 'count') {
@@ -128,11 +129,16 @@ function advance(state, action, fresh = false) {
     state.stopped = consecutive >= 3 || recent >= 10;
     phase = flow.next(phase, state.stopped ? 'limit' : 'below');
   }
-  return phase === 'stop'
-    ? { kind: phase, reason: 'Automatic review stopped this turn after ' +
-      (state.window.slice(-3).every(Boolean) ? '3 consecutive policy denials.' : '10 policy denials in the last 50 reviews.') +
-      ' Stop and wait for a new user message.' }
-    : { kind: phase };
+  if (phase !== 'stop') return { kind: phase };
+  const consecutive = state.window.length - 1 - state.window.lastIndexOf(false);
+  return {
+    kind: phase,
+    newlyStopped: !wasStopped && Boolean(state.stopped),
+    consecutiveDenials: consecutive,
+    reason: 'Automatic review stopped this turn after ' +
+      (consecutive >= 3 ? '3 consecutive policy denials.' : '10 policy denials in the last 50 reviews.') +
+      ' Stop and wait for a new user message.',
+  };
 }
 
 // The root revision distinguishes repeated instructions. Persisting a pending

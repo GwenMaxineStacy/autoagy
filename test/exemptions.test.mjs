@@ -371,3 +371,34 @@ test('nonempty ripgrep configuration also forces review of pipes and explicit fi
     assert.equal(run(line), 'review', line);
   assert.equal(run('grep alpha notes'), 'exempt');
 });
+
+test('edit_file supports multi-edit Edits arrays while rejecting malformed or multi-path payloads', t => {
+  const { cwd, scope } = fixture(t);
+  const validEdits = [{ Target: 'alpha', Replacement: 'beta' }, { Target: 'gamma', Replacement: '' }];
+  assert.equal(scope('edit_file', { Path: 'notes', Edits: validEdits }), 'exempt');
+  assert.equal(scope('edit_file', { Path: path.join(cwd, 'notes'), Edits: [{ Target: 'a', Replacement: 'b' }] }), 'exempt');
+  assert.equal(scope('edit_file', { Path: '../outside', Edits: validEdits }), 'review');
+  assert.equal(scope('edit_file', { Path: '.env', Edits: validEdits }), 'review');
+
+  const malformed = [
+    { Path: 'notes' },
+    { Path: 'notes', Edits: [] },
+    { Path: 'notes', Edits: 'not-array' },
+    { Path: 'notes', Edits: [null] },
+    { Path: 'notes', Edits: [['a', 'b']] },
+    { Path: 'notes', Edits: [{ Target: 'a' }] },
+    { Path: 'notes', Edits: [{ Replacement: 'b' }] },
+    { Path: 'notes', Edits: [{ Target: 1, Replacement: 'b' }] },
+    { Path: 'notes', Edits: [{ Target: 'a', Replacement: null }] },
+    { Path: 'notes', Edits: [{ Target: 'a', Replacement: 'b', Path: '/etc/hosts' }] },
+    { Path: 'notes', Edits: validEdits, TargetFile: '/etc/hosts' },
+    { Path: 'notes', Edits: validEdits, OtherPath: '/etc/hosts' },
+    { Path: 'notes', Target: 'a', Replacement: 'b', Edits: validEdits },
+  ];
+  for (const args of malformed) {
+    const decision = beforeReview({ hookEventName: 'PreToolUse', conversationId: 'test',
+      workspacePaths: [cwd], cwd, toolCall: { id: 'e1', name: 'edit_file', args } }, '/home');
+    assert.equal(decision.kind, 'reject', JSON.stringify(args));
+    assert.match(decision.reason, /Incomplete file operation\./);
+  }
+});

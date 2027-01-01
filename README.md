@@ -4,7 +4,7 @@ autoagy 在 AGY CLI 调用工具前，用独立的只读审核员检查操作风
 
 **简体中文** · [English](README.en.md) · [审核规则与实测](docs/guardian-0.180.md) · [安全与恢复](SECURITY.md)
 
-`0.3.0` · `Linux x86-64 / macOS` · `Node.js >= 20` · `AGY CLI 1.6.7 实测` · `Codex 0.180.0 核心策略对齐` · [AGPL-3.0-only](LICENSE)
+`0.3.1` · `Linux x86-64 / macOS` · `Node.js >= 20` · `AGY CLI 1.6.7 实测` · `Codex 0.180.0 核心策略对齐` · [AGPL-3.0-only](LICENSE)
 
 ## 从工具请求到裁决
 
@@ -98,6 +98,8 @@ agy plugin validate --strict "$HOME/.gemini/config/plugins/autoagy"
 ## 配置、日志与边界
 
 默认使用审核员返回的 `outcome`。如需评分模式，在启动 AGY 的环境中设置 `AUTOAGY_DENY_THRESHOLD_BASIS_POINTS`，取值为 0 到 10000 的整数。审核员返回整数百分比 `p_deny`。当 `p_deny × 100` 大于或等于阈值时拒绝。例如阈值为 `5000` 时，50% 即触发拒绝。无效配置会阻止需要审核的请求。
+
+如需启用本地 Discord Webhook 告警（仅在连续 3 次暗号回执校验失败或连续 3 次政策拒绝停轮时发送脱敏摘要），可在 `~/.gemini/autoagy/config.json` 写入 `{"discordWebhookUrl": "https://discord.com/api/webhooks/<id>/<token>"}`。
 
 ~~~sh
 node plugin/bin/cli.mjs status

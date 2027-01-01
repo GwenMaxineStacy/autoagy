@@ -247,27 +247,29 @@ test('a failed attempt and a Chinese refusal go through the official CLI protoco
 test('model, agent, tools, status and structured output must all agree before approval', async (t) => {
   const wrongSession = stream(approval);
   wrongSession[1].step_update.conversation_id = 'other';
-  const invalidIdentity = [
-    wrongSession,
-    [...stream(approval), stream({ ...approval, outcome: 'deny' }).at(-1)],
-    stream(approval, { init: { model: 'other' } }),
-    stream(approval, { init: { agent: 'main' } }),
-    [...stream(approval).slice(0, 3), { event: 'step_update', step_update: { conversation_id: 'review', step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command' } }, stream(approval).at(-1)],
-    stream(approval, { init: { permission_mode: 'always-proceed' } }),
-    stream(approval, { result: { conversation_id: 'other' } }),
+  const cases = [
+    [wrongSession, undefined, 'transport:stream'],
+    [[...stream(approval), stream({ ...approval, outcome: 'deny' }).at(-1)], 28, 'transport:stream'],
+    [stream(approval, { init: { model: 'other' } }), undefined, 'transport:init'],
+    [stream(approval, { init: { agent: 'main' } }), undefined, 'transport:init'],
+    [[...stream(approval).slice(0, 3), { event: 'step_update', step_update: { conversation_id: 'review', step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command' } }, stream(approval).at(-1)], 28, 'transport:investigation'],
+    [stream(approval, { init: { permission_mode: 'always-proceed' } }), undefined, 'transport:init'],
+    [stream(approval, { result: { conversation_id: 'other' } }), undefined, 'transport:stream'],
+    [stream(approval, { result: { structured_output: { ...approval, outcome: 'deny' } } }), 28, 'transport:receipt'],
+    [stream(approval, { result: { response: '', structured_output: undefined } }), 28, 'transport:receipt'],
+    [stream(approval, { result: { status: 'CANCELLED' } }), 28, 'process'],
   ];
-  const invalidVerdict = [
-    stream(approval, { result: { structured_output: { ...approval, outcome: 'deny' } } }),
-    stream(approval, { result: { response: '', structured_output: undefined } }),
-    stream(approval, { result: { status: 'CANCELLED' } }),
-  ];
-  for (const turn of [...invalidIdentity, ...invalidVerdict]) {
+  for (const [turn, expectedTokens, expectedStage] of cases) {
     const { ctx, payload, records, requests } = fakeHelium(t, [turn, stream(approval)]);
-    assert.equal((await nativeHook(payload, ctx)).kind, 'deny');
+    const decision = await nativeHook(payload, ctx);
+    assert.equal(decision.kind, 'deny');
     const [row] = records();
     assert.equal(requests().length, 1);
-    assert.equal(row.review.usage?.total_tokens, invalidIdentity.includes(turn) ? undefined : 28);
-    assert.ok(['waiting', 'answering', 'investigating', 'complete', 'process', 'assessment', 'transport'].includes(row.review.failureStage));
+    assert.equal(row.review.usage?.total_tokens, expectedTokens);
+    assert.equal(row.review.failureStage, expectedStage);
+    if (expectedStage.startsWith('transport:')) {
+      assert.ok(decision.reason.includes('(' + expectedStage + ')'), decision.reason);
+    }
   }
 });
 
@@ -300,7 +302,7 @@ test('installer refuses old grants or pre-existing copies and leaves native unin
   assert.notEqual(run([], old).status, 0);
   assert.notEqual(run(['--uninstall'], old).status, 0);
   // CLI 1.6.6 omits empty component lists, including rules.
-  const native = { name: 'autoagy', version: '0.3.0', agents: ['autoagy-guardian'], hooks: ['autoagy'] };
+  const native = { name: 'autoagy', version: '0.3.1', agents: ['autoagy-guardian'], hooks: ['autoagy'] };
   assert.notEqual(run(['--uninstall'], [{ ...native, rules: ['AGENTS'] }]).status, 0);
   assert.equal(run(['--uninstall'], [native]).status, 0);
   const state = path.join(home, '.gemini', 'autoagy');
@@ -407,7 +409,7 @@ test('build is repeatable, protects modified outputs, and cannot publish a parti
   }
   assert.deepEqual(fs.readdirSync(path.join(copy, 'lib')).sort(), [
     'approval-cache.mjs', 'command-safety.mjs', 'context.mjs', 'exemptions.mjs', 'history.mjs', 'investigation.mjs', 'lock.mjs', 'machines.mjs',
-    'network.mjs', 'paths.mjs', 'privacy.mjs', 'review.mjs', 'reviewer.mjs', 'sandbox.mjs', 'telemetry.mjs', 'transport.mjs',
+    'network.mjs', 'notify.mjs', 'paths.mjs', 'privacy.mjs', 'review.mjs', 'reviewer.mjs', 'sandbox.mjs', 'telemetry.mjs', 'transport.mjs',
   ]);
   const local = path.join(copy, 'local.txt');
   fs.writeFileSync(local, 'mine');
@@ -891,13 +893,35 @@ function multipartCLI(scenarios) {
     const pair = [...part.matchAll(/^(?:BEGIN|END) ([a-f0-9]+)$/gm)].map(m => m[1]);
     receipts.push(...pair);
     if (!i) {
-      result('SUCCESS', 5, JSON.stringify({ receipts: mode === 'wrong-first' ? [] : pair }));
+      const wrongFirst = mode === 'wrong-first' || mode.startsWith('wrong-first-');
+      result('SUCCESS', 5, JSON.stringify({ receipts: wrongFirst ? [] : pair }));
       continue;
     }
     if (mode === 'exit' || /^[A-Z]+$/.test(mode)) process.exitCode = 3;
     const status = /^[A-Z]+$/.test(mode) ? mode : 'SUCCESS';
     const answer = mode === 'score' ? { p_deny: 1 } : { outcome: 'allow' };
     if (mode !== 'missing') answer.receipts = mode === 'wrong' ? ['fake'] : receipts;
+    if (mode === 'wrong-first-conflict') {
+      send({ event: 'result', result: { conversation_id: id, status, usage: { total_tokens: 7 },
+        response: JSON.stringify(answer), structured_output: { receipts, outcome: 'deny' } } });
+      continue;
+    }
+    if (mode === 'wrong-first-dup-receipt') {
+      result(status, 7, '{"receipts":[],' + JSON.stringify(answer).slice(1));
+      continue;
+    }
+    if (mode === 'dup-outcome') {
+      result(status, 7, '{"outcome":"deny",' + JSON.stringify(answer).slice(1));
+      continue;
+    }
+    if (mode === 'dup-pdeny') {
+      result(status, 7, '{"p_deny":10,"p_deny":90,"receipts":' + JSON.stringify(receipts) + '}');
+      continue;
+    }
+    if (mode === 'empty-final') {
+      result(status, 7, '{}');
+      continue;
+    }
     result(status, 7, ['parse','cut'].includes(mode) ? '{' : JSON.stringify(answer));
   }
 }
@@ -947,18 +971,109 @@ test('multipart CLI only retries complete successful turns with malformed final 
 });
 
 for (const [mode, stage, tokens] of [
-  ['between','interrupted',12], ['exit','process',12], ['cut','transport',12],
-  ['lost','transport',5], ['bad-stream','transport',5], ['wrong','transport',12],
-  ['missing','transport',12], ['wrong-first','transport',12],
+  ['between','interrupted',12], ['exit','process',12], ['cut','transport:log',12],
+  ['lost','transport:stream',5], ['bad-stream','transport:stream',5],
+  ['wrong-first-conflict','transport:receipt',12], ['wrong-first-dup-receipt','transport:receipt',12],
+  ['dup-outcome','assessment',12], ['dup-pdeny','assessment',12],
 ]) {
   test('multipart CLI cannot approve or retry ' + mode, async t => {
-    const r = await exercisePackets(t, [mode, 'ok']);
+    const r = await exercisePackets(t, [mode, 'ok'], mode === 'dup-pdeny' ? 500 : undefined);
     assert.equal(r.status, mode === 'between' ? 'cancelled' : 'failed');
     assert.equal(r.failureStage, stage);
     assert.equal(r.attempts, 1);
+    assert.equal(r.receiptFailures, undefined);
     assert.equal(r.usage?.total_tokens, tokens);
   });
 }
+
+test('final empty object {} is treated as parse error, never a pure receipt failure', async t => {
+  const r = await exercisePackets(t, ['empty-final']);
+  assert.equal(r.status, 'failed');
+  assert.equal(r.attempts, 3);
+  assert.equal(r.receiptFailures, undefined);
+  assert.notEqual(r.failureStage, 'transport:receipt');
+});
+
+for (const mode of ['wrong', 'missing', 'wrong-first']) {
+  test('multipart CLI retries receipt mismatch up to 3 attempts without policy strikes: ' + mode, async t => {
+    const recovered = await exercisePackets(t, [mode, 'ok']);
+    assert.equal(recovered.status, 'approved');
+    assert.equal(recovered.attempts, 2);
+    assert.equal(recovered.receiptFailures, 1);
+    assert.equal(recovered.usage?.total_tokens, 24);
+
+    const exhausted = await exercisePackets(t, [mode]);
+    assert.equal(exhausted.status, 'failed');
+    assert.equal(exhausted.failureStage, 'transport:receipt');
+    assert.equal(exhausted.attempts, 3);
+    assert.equal(exhausted.receiptFailures, 3);
+    assert.equal(exhausted.usage?.total_tokens, 36);
+  });
+}
+
+test('reviewer accepts transient AGY error_message and verified gaps, rejects forged gaps and reports sub-stages', async t => {
+  function runWithMode(mode) {
+    const home = temporaryHome(t);
+    const bin = path.join(home, '.local/bin');
+    const cwd = path.join(home, 'work');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.mkdirSync(cwd);
+    fs.mkdirSync(path.join(home, '.gemini/autoagy/guardian'), { recursive: true });
+    fs.writeFileSync(path.join(bin, 'agy'), '#!' + process.execPath + '\n' + `
+      const fs = require('node:fs');
+      const mode = ${JSON.stringify(mode)};
+      const id = 'rev-err-' + mode;
+      const line = fs.readFileSync(0, 'utf8').trim();
+      const prompt = JSON.parse(line).message.content;
+      const dir = process.env.HOME + '/.gemini/antigravity-cli/brain/' + id + '/.system_generated/logs';
+      fs.mkdirSync(dir, { recursive: true });
+      const receipts = [...prompt.matchAll(/^(?:BEGIN|END) ([a-f0-9]+)$/gm)].map(m => m[1]);
+      const rows = [{ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 0, content: '<USER_REQUEST>\\n' + prompt + '\\n</USER_REQUEST>' }];
+      if (mode === 'error-msg' || mode === 'error-gap') {
+        rows.push({ type: 'ERROR_MESSAGE', source: 'SYSTEM', status: 'DONE', step_index: 1, error: 'API error (attempt 1): EOF' });
+      } else if (mode === 'forged-gap') {
+        rows.push({ type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', step_index: 1, tool_calls: [{ name: 'run_command' }] });
+      }
+      fs.writeFileSync(dir + '/transcript_full.jsonl', rows.map(r => JSON.stringify(r)).join('\\n') + '\\n');
+      const send = ev => console.log(JSON.stringify(ev));
+      send({ event: 'init', conversation_id: id, init: { agent: 'autoagy-guardian', model: 'gemini-helium-low', tools: [], permission_mode: 'request-review' } });
+      send({ event: 'step_update', step_update: { conversation_id: id, step_index: 0, state: 'DONE', step_type: 'user_input' } });
+      if (mode === 'error-msg') {
+        send({ event: 'step_update', step_update: { conversation_id: id, step_index: 1, state: 'DONE', step_type: 'error_message' } });
+      }
+      if (mode === 'bad-session') {
+        send({ event: 'step_update', step_update: { conversation_id: id, step_index: 1, state: 'DONE', step_type: 'error_message' } });
+      } else {
+        send({ event: 'step_update', step_update: { conversation_id: id, step_index: 2, state: 'DONE', step_type: 'agent_response' } });
+      }
+      send({ event: 'result', result: { conversation_id: id, status: 'SUCCESS', usage: { total_tokens: 19 },
+        response: JSON.stringify({ receipts, outcome: 'allow' }) } });
+    `, { mode: 0o700 });
+    const req = { ...event, cwd, workspacePaths: [cwd], reviewContext: { rootUserMessages: [{ at: 0, text: 'ok' }] } };
+    const reviewer = heliumReviewer(home, req);
+    return runAttempts(req, reviewer, { timeoutSec: 5, maxAttempts: 2, retryable, retryDelay: () => 1 }, raw => parseVerdict(raw));
+  }
+  const okMsg = await runWithMode('error-msg');
+  assert.equal(okMsg.status, 'approved');
+  assert.equal(okMsg.attempts, 1);
+  assert.equal(okMsg.usage.total_tokens, 19);
+
+  const okGap = await runWithMode('error-gap');
+  assert.equal(okGap.status, 'approved');
+  assert.equal(okGap.attempts, 1);
+
+  const forged = await runWithMode('forged-gap');
+  assert.equal(forged.status, 'failed');
+  assert.equal(forged.failureStage, 'transport:log');
+  assert.equal(forged.attempts, 1);
+  assert.equal(forged.usage.total_tokens, 19);
+
+  const badSession = await runWithMode('bad-session');
+  assert.equal(badSession.status, 'failed');
+  assert.equal(badSession.failureStage, 'transport:session');
+  assert.equal(badSession.attempts, 1);
+  assert.equal(badSession.usage.total_tokens, 19);
+});
 
 test('multipart timeout keeps confirmed prefix usage and cannot restart the deadline', async t => {
   const r = await exercisePackets(t, ['timeout', 'ok'], undefined, 1);
