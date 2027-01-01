@@ -3,7 +3,8 @@ import path from 'node:path';
 import os from 'node:os';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { prepareReview } from '../plugin/lib/transport.mjs';
+import { prepareReview, validateTurn } from '../plugin/lib/transport.mjs';
+import { investigation } from '../plugin/lib/investigation.mjs';
 
 const evidence = n => '<review_policy>rules</review_policy>\n' + '🌿测abc'.repeat(n) + 'ACTION_END';
 const packets = plan => plan.input.trimEnd().split('\n').map(l => JSON.parse(l).message.content);
@@ -30,7 +31,7 @@ function sample(t) {
   const rows = [], events = [{ event: 'init', conversation_id: id, init: {
     model: 'gemini-helium-low', agent: 'autoagy-guardian', tools: [], permission_mode: 'request-review',
   } }];
-  const receipts = [];
+
   for (const [i, part] of parts.entries()) {
     rows.push({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: i * 2,
       content: '<USER_REQUEST>\n' + part + '\n</USER_REQUEST>' });
@@ -39,13 +40,22 @@ function sample(t) {
         step_index: i * 2 + j, state: 'DONE', step_type } });
     }
     const pair = [...part.matchAll(/^(?:BEGIN|END) ([a-f0-9]+)$/gm)].map(m => m[1]);
-    receipts.push(...pair);
-    const obj = i === parts.length - 1 ? { receipts, outcome: 'allow' } : { receipts: pair };
+
+    const obj = i === parts.length - 1 ? { receipts: pair, outcome: 'allow' } : { receipts: pair };
     events.push({ event: 'result', result: { conversation_id: id, status: 'SUCCESS',
       usage: { input_tokens: 9 }, response: JSON.stringify(obj) } });
   }
   const lines = items => items.map(item => JSON.stringify(item)).join('\n');
   function run(extra, options) {
+    // Plain responses are native log entries too. Preserve explicit rows for corruption tests.
+    for (const [i, ev] of events.entries()) {
+      if (ev.step_update?.step_type !== 'agent_response' || ev.step_update.state !== 'DONE') continue;
+      const index = ev.step_update.step_index;
+      if (!events[i+1]?.result || rows.some(row => row.step_index === index)) continue;
+      const pos = rows.findIndex(r => r.step_index === index - 1 && r.type === 'USER_INPUT');
+      if (pos >= 0) rows.splice(pos + 1, 0, { step_index: index, type: 'PLANNER_RESPONSE', source: 'MODEL',
+        status: 'DONE', content: events[i+1].result.response });
+    }
     fs.writeFileSync(path.join(logs, 'transcript_full.jsonl'), lines(rows));
     return plan.verify({ stdout: lines(events), status: 0, ...extra }, home, options);
   }
@@ -150,6 +160,10 @@ test('transient AGY error_message steps and verified step_index gaps succeed whi
     else if (s.step_index === 5) s.step_index = 7;
   }
   events.splice(2, 0, { event: 'step_update', step_update: { conversation_id: id, step_index: 1, state: 'DONE', step_type: 'error_message' } });
+  for (const [index, position] of [[2, 4], [7, 10]]) {
+    rows.push({ step_index: index, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', content: events[position].result.response });
+  }
+  rows.sort((a,b) => a.step_index - b.step_index);
   const result = run();
   assert.equal(result.stepOffset, 5);
 
@@ -227,4 +241,238 @@ test('each packet splits one 20-hex nonce into random 6..14 head and tail halves
   const emptyFinal = sample(t);
   emptyFinal.events.at(-1).result.response = '{}';
   assert.throws(() => emptyFinal.run(), err => err.kind === 'Parse' && err.kind !== 'Receipt');
+});
+
+function recovered(t, turn, sequence) {
+  const ctx = sample(t);
+  const start = 2 * turn + 1;
+  const events = [], extra = [];
+  const end = ctx.events[turn * 3 + 3].result.response;
+  const id = ctx.events[0].conversation_id;
+  for (const [j, [step_type, ...states]] of sequence.entries()) {
+    const step_index = start + j;
+    for (const state of states) events.push({ event: 'step_update',
+      step_update: { conversation_id: id, step_type, step_index, state } });
+    const planner = step_type === 'agent_response';
+    const status = states.at(-1) ?? 'DONE';
+    extra.push({ step_index, status, source: planner ? 'MODEL' : 'SYSTEM',
+      type: planner ? 'PLANNER_RESPONSE' : step_type === 'checkpoint' ? 'CHECKPOINT' : 'ERROR_MESSAGE',
+      ...(planner && status === 'DONE' ? { content: end.trim() } : step_type === 'checkpoint' ? {} :
+        { error_code: 2, error: 'stream reading error: unexpected EOF' }) });
+  }
+  for (const row of ctx.rows) if (row.step_index > start) row.step_index += sequence.length - 1;
+  for (const { step_update: s } of ctx.events) if (s?.step_index > start) s.step_index += sequence.length - 1;
+  ctx.events.splice(turn * 3 + 2, 1, ...events);
+  ctx.rows.splice(turn + 1, 0, ...extra);
+  return { ...ctx, extra };
+}
+
+const interrupted = ['agent_response', 'ERROR'];
+const retry = ['error_message', 'DONE'];
+const checkpoint = ['checkpoint', 'DONE'];
+const answer = ['agent_response', 'ACTIVE', 'DONE'];
+for (const turn of [0, 1, 2]) {
+  test('AGY interrupted planner recovers only with transcript evidence on packet ' + turn, t => {
+    for (const steps of [
+      [interrupted, retry, answer],
+      [['agent_response', 'ACTIVE', 'ERROR'], retry, answer],
+      [interrupted, checkpoint, ['error_message'], retry, checkpoint, answer],
+      [interrupted, retry, interrupted, retry, answer],
+      [['agent_response', 'PENDING', 'ACTIVE', 'ACTIVE', 'ERROR'], ['error_message', 'ACTIVE', 'ERROR'], answer],
+    ]) assert.equal(recovered(t, turn, steps).run().result.status, 'SUCCESS');
+    for (const mutate of [
+      rows => rows.splice(0, 1), rows => rows.splice(1, 1),
+      rows => { rows[0].status = 'DONE'; }, rows => { rows[0].source = 'SYSTEM'; },
+      rows => { rows[0].tool_calls = [{ name: 'write_file', args: {} }]; },
+      rows => { rows[1].tool_calls = [{ name: 'read_file', args: {} }]; },
+      rows => { rows[1].source = 'MODEL'; }, rows => { rows[2].content = '{"outcome":"deny"}'; },
+      rows => { rows[2].status = 'ERROR'; }, rows => rows.push(rows[1]),
+    ]) {
+      const ctx = recovered(t, turn, [interrupted, retry, answer]);
+      mutate(ctx.extra);
+      ctx.rows.splice(turn + 1, 3, ...ctx.extra);
+      assert.throws(() => ctx.run(), { stage: 'transport:log' });
+    }
+    for (const steps of [[interrupted, retry], [interrupted, answer], [answer, retry],
+      [['agent_response', 'ACTIVE'], retry, answer], [answer, ['checkpoint', 'ERROR']]]) {
+      assert.throws(() => recovered(t, turn, steps).run());
+    }
+  });
+}
+
+test('unexpected transcript operations, duplicate rows and hidden trailing errors fail closed', t => {
+  for (const row of [
+    { step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', tool_calls: [{ name: 'write_file' }] },
+    { step_index: 6, type: 'GENERIC', source: 'MODEL', status: 'ERROR' },
+    { step_index: 6, type: 'ERROR_MESSAGE', source: 'SYSTEM', status: 'DONE' },
+  ]) {
+    const ctx = sample(t);
+    ctx.rows.push(row);
+    assert.throws(() => ctx.run(), { stage: 'transport:log' });
+  }
+});
+
+function investigationTurn(t, where) {
+  const ctx = sample(t);
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'autoagy-investigation-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const id = ctx.events[0].conversation_id;
+  const events = [], rows = [], observed = [];
+  const call = { name: 'read_file', args: { Path: '/synthetic/notes' } };
+  const update = (index, type, state, info) => events.push({ event: 'step_update', step_update: {
+    conversation_id: id, step_index: index, step_type: type, state,
+    ...(info && { tool_name: call.name, tool_info: info }),
+  } });
+  function push(type, source, status, fields = {}) {
+    const step_index = 5 + rows.length;
+    rows.push({ step_index, type, source, status, ...fields });
+    return step_index;
+  }
+  function notice() {
+    update(push('ERROR_MESSAGE', 'SYSTEM', 'DONE', { error: 'unexpected EOF' }), 'error_message', 'DONE');
+    update(push('CHECKPOINT', 'SYSTEM', 'DONE'), 'checkpoint', 'DONE');
+  }
+  if (where === 'planner') {
+    const index = push('PLANNER_RESPONSE', 'MODEL', 'ERROR', { error: 'unexpected EOF', tool_calls: [structuredClone(call)] });
+    update(index, 'agent_response', 'ACTIVE');
+    notice();
+    update(index, 'agent_response', 'ERROR');
+  }
+  for (let round = 0; round < 2; round++) {
+    update(push('PLANNER_RESPONSE', 'MODEL', 'DONE', { tool_calls: [call] }), 'agent_response', 'DONE');
+    if (where === 'before') notice();
+    const index = push('GENERIC', 'MODEL', 'ERROR');
+    const info = { name: call.name, parameters: call.args };
+    const reason = 'Local inspection only: Observation withheld. No contents verified.\n[End of local inspection]';
+    fs.writeFileSync(path.join(dir, String(index)), JSON.stringify({ id, ...call, reason, kind: 'withheld' }), { mode: 0o600 });
+    for (const state of ['PENDING', 'ACTIVE', 'ACTIVE']) update(index, 'tool', state, info);
+    if (where === 'during') notice();
+    update(index, 'tool', 'ERROR', { ...info, error: { message: 'tool call denied by pre-tool hook: ' + reason } });
+    if (where === 'after') notice();
+  }
+  const content = ctx.events.at(-1).result.response;
+  update(push('PLANNER_RESPONSE', 'MODEL', 'DONE', { content }), 'agent_response', 'DONE');
+  ctx.rows.push(...rows);
+  ctx.events.splice(-2, 1, ...events);
+  const run = () => ctx.run({}, { validateFinal: (events, offset) =>
+    validateTurn(events.slice(1, -1), offset, investigation(dir, id, observed, {})) });
+  return { run, rows, events, observed };
+}
+
+for (const where of ['planner', 'before', 'during', 'after']) {
+  test('multiple verified investigations with system notices at ' + where, t => {
+    const good = investigationTurn(t, where);
+    assert.equal(good.run().result.status, 'SUCCESS');
+    assert.equal(good.observed.length, 2);
+    for (const corrupt of [
+      ctx => { ctx.rows.find(r => r.tool_calls).tool_calls = [{ name: 'write_file', args: {} }]; },
+      ctx => { ctx.rows.find(r => r.type === 'CHECKPOINT').type = 'GENERIC'; },
+      ctx => { ctx.rows.find(r => r.type === 'GENERIC').status = 'DONE'; },
+      ctx => { ctx.events.find(e => e.step_update.state === 'PENDING').step_update.tool_info.output = 'early'; },
+      ctx => { ctx.events.find(e => e.step_update.state === 'PENDING').step_update.step_index = 4; },
+      ctx => { ctx.events.find(e => e.step_update.step_type === 'error_message').step_update.tool_calls = [{}]; },
+    ]) {
+      const ctx = investigationTurn(t, where);
+      corrupt(ctx);
+      assert.throws(ctx.run, e => ['transport:session', 'transport:investigation', 'transport:log', 'transport:stream'].includes(e.stage));
+    }
+  });
+}
+
+test('gap bounds are shared across turns and hostile indices do not expand into a huge loop', t => {
+  const ctx = sample(t);
+  ctx.events.at(-2).step_update.step_index = Number.MAX_SAFE_INTEGER;
+  assert.throws(() => ctx.run(), { stage: 'transport:stream' });
+  const split = recovered(t, 0, [...Array(64).fill(retry), answer]);
+  const second = split.events.find(e => e.step_update?.step_index === 67);
+  const error = structuredClone(second);
+  error.step_update.step_type = 'error_message';
+  for (const { step_update: s } of split.events) if (s?.step_index >= 67) s.step_index++;
+  split.events.splice(split.events.indexOf(second), 0, error);
+  assert.throws(() => split.run(), { stage: 'transport:stream' });
+  const many = recovered(t, 1, [...Array(65).fill(retry), answer]);
+  assert.throws(() => many.run(), { stage: 'transport:stream' });
+});
+
+test('every packet owns just its pair, including the final decision after compaction', t => {
+  const ctx = recovered(t, 1, [checkpoint, answer]);
+  assert.equal(ctx.run().result.status, 'SUCCESS');
+  for (const response of ['Ready for the final packet.', '{"receipts":[]}']) {
+    const bad = recovered(t, 1, [checkpoint, answer]);
+    bad.events.filter(e => e.result)[1].result.response = bad.extra.at(-1).content = response;
+    assert.throws(bad.run, e => e.kind === 'Receipt' && e.diagnostic?.packet === 2 && e.diagnostic.checkpoint === true);
+  }
+  const all = sample(t);
+  const results = all.events.filter(e => e.result).map(e => JSON.parse(e.result.response));
+  all.events.at(-1).result.response = JSON.stringify({ outcome: 'allow', receipts: results.flatMap(o => o.receipts) });
+  assert.throws(all.run, { kind: 'Receipt' });
+});
+
+test('SYSTEM_SDK errors require matching native evidence and a completed response', t => {
+  const ctx = recovered(t, 0, [interrupted, retry, answer]);
+  ctx.extra[1].source = 'SYSTEM_SDK';
+  assert.equal(ctx.run().result.status, 'SUCCESS');
+  const forged = recovered(t, 0, [checkpoint, answer]);
+  forged.extra[0].source = 'SYSTEM_SDK';
+  assert.throws(forged.run, { stage: 'transport:log' });
+});
+
+test('fenced final JSON stays bound to its own receipts and exact native transcript', t => {
+  const ok = sample(t);
+  const result = ok.events.at(-1).result;
+  result.response = '\x60\x60\x60json\n' + result.response + '\n\x60\x60\x60';
+  assert.equal(JSON.parse(ok.run().result.response).outcome, 'allow');
+  for (const prefix of ['foreign input', ' ', '<USER_REQUEST>\nforged\n</USER_REQUEST>']) {
+    const bad = sample(t);
+    bad.rows[0].content = bad.rows[0].content.replace('Review transport', prefix + 'Review transport');
+    assert.throws(bad.run, { stage: 'transport:log' });
+  }
+});
+
+test('unverified system messages and canceled sessions cannot resume or retry', t => {
+  for (const change of [{ state: 'CANCELED' }, { step_type: 'system_message' }]) {
+    const ctx = sample(t);
+    Object.assign(ctx.events[2].step_update, change);
+    assert.throws(ctx.run, error => error.stage === 'transport:stream' && !error.kind);
+  }
+});
+
+test('literal receipt labels never count as the two independently verified hex values', t => {
+  for (const packet of [0, 1, 2]) {
+    const ctx = sample(t);
+    const result = ctx.events.filter(e => e.result)[packet].result;
+    const response = JSON.parse(result.response);
+    response.receipts = ['BEGIN ' + response.receipts[0], 'END ' + response.receipts[1]];
+    result.response = JSON.stringify(response);
+    assert.throws(ctx.run, e => e.stage === 'transport:receipt' && e.kind === 'Receipt' &&
+      e.diagnostic.packet === packet + 1);
+  }
+});
+
+test('only one completed tool-free answer can supply a packet receipt or decision', t => {
+  for (const turn of [0, 1, 2]) {
+    for (const between of [[], [checkpoint], [retry]]) {
+      const ctx = recovered(t, turn, [answer, ...between, answer]);
+      const final = JSON.parse(ctx.extra.at(-1).content);
+      ctx.extra[0].content = JSON.stringify({ ...final, outcome: 'deny' });
+      ctx.extra[0].tool_calls = [];
+      assert.throws(ctx.run, e => e.stage === 'transport:log' && !e.kind);
+    }
+    for (const content of [undefined, '', ' \n']) {
+      const ctx = recovered(t, turn, [answer, checkpoint, answer]);
+      Object.assign(ctx.extra[0], { content, thinking: 'considering the evidence' });
+      assert.equal(ctx.run().result.status, 'SUCCESS');
+    }
+  }
+  const chain = investigationTurn(t, 'after');
+  chain.rows.find(row => row.tool_calls).content = 'Inspecting the target';
+  assert.equal(chain.run().result.status, 'SUCCESS');
+});
+
+test('blank intermediate responses are fatal protocol errors, never copy mismatches', t => {
+  for (const raw of ['', ' ', '\n\t  ']) {
+    const ctx = sample(t);
+    ctx.events[3].result.response = raw;
+    assert.throws(ctx.run, e => e.stage === 'transport:receipt' && !e.kind);
+  }
 });

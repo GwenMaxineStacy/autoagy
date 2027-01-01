@@ -5,7 +5,7 @@ unset NODE_OPTIONS NODE_PATH
 for node in "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
   [ -x "$node" ] || continue
   deadline=105s
-  if [ "${AUTOAGY_REVIEW_DEPTH+x}" = x ]; then deadline=4s; fi
+  if [ "${AUTOAGY_REVIEW_DEPTH+x}" = x ]; then deadline=8s; fi
   timeout_bin=
   for bin in /usr/bin/timeout /opt/homebrew/bin/gtimeout /usr/local/bin/gtimeout; do
     if [ -x "$bin" ]; then

@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { turnContext } from '../plugin/lib/context.mjs';
 import { recordTurn } from './receipt-fixture.mjs';
+import { searchAllowed } from '../plugin/lib/network.mjs';
+import { prepareReview } from '../plugin/lib/transport.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -82,10 +85,15 @@ test('all AGY modes review, approvals always retain host checks, no risk reclass
 
 test('out-of-workspace reads and writes go to the same semantic reviewer with exact user evidence', async (t) => {
   for (const name of ['read_file', 'write_file', 'edit_file', 'run_command', 'call_mcp_tool']) {
-    const args = name === 'run_command' ? { CommandLine: 'cat ../fixture' }
-      : { Path: '../fixture', Content: 'test', Target: 'a', Replacement: 'b' };
+    const args = {
+      run_command: { CommandLine: 'cat ../fixture' },
+      read_file: { Path: '../fixture' },
+      write_file: { Path: '../fixture', Content: 'test' },
+      edit_file: { Path: '../fixture', Target: 'a', Replacement: 'b' },
+      call_mcp_tool: { ServerName: 'fixture', ToolName: 'read', Arguments: { Path: '../fixture' } },
+    }[name];
     const { ctx, calls } = session(t, (e, n) => {
-      assert.equal(e.toolCall.args, args);
+      assert.deepEqual(e.toolCall.args, args);
       assert.equal(e.lastUserInput, ['', '请处理样本', '请处理 ../fixture', '拒绝这个动作'][n - 1]);
       return n === 4 ? { outcome: 'deny' } : { outcome: 'allow' };
     });
@@ -131,7 +139,7 @@ test('fresh install uses AGY only and ships no grants, old launcher, global rule
   for (const item of ['rules', 'lib/setup.mjs', 'lib/tripwire.mjs', 'lib/reviewers.mjs', 'lib/tokens.mjs']) {
     assert.equal(fs.existsSync(path.join(copy, item)), false, item);
   }
-  assert.deepEqual(invokeHook(copy, home, { ...event, toolCall: { ...event.toolCall, name: 'ask_question' } }), {});
+  assert.deepEqual(invokeHook(copy, home, { ...event, toolCall: { ...event.toolCall, name: 'ask_question', args: { questions: [{ question: 'Which?', options: ['one', 'two'], is_multi_select: false }] } } }), {});
   for (const arg of ['setup', 'prune-reviews', 'mode', 'approve']) {
     assert.notEqual(spawnSync(process.execPath, [path.join(copy, 'bin/cli.mjs'), arg],
       { env: { HOME: home, PATH: home } }).status, 0);
@@ -139,7 +147,7 @@ test('fresh install uses AGY only and ships no grants, old launcher, global rule
   assert.deepEqual(fs.readdirSync(path.join(home, '.gemini')), ['autoagy']);
 });
 
-function fakeHelium(t, sequence) {
+function fakeHelium(t, sequence, proxyKeys = []) {
   const home = temporaryHome(t);
   const workspace = path.join(home, 'workspace');
   const bin = path.join(home, '.local', 'bin');
@@ -149,10 +157,11 @@ function fakeHelium(t, sequence) {
   const stub = [
     "const fs = require('node:fs');",
     "const sequence = " + JSON.stringify(sequence) + ";",
+    "const proxyKeys = " + JSON.stringify(proxyKeys) + ";",
     "const log = process.env.HOME + '/requests';",
     "const index = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\\n').length : 0;",
     "const input = JSON.parse(fs.readFileSync(0, 'utf8'));",
-    "fs.appendFileSync(log, JSON.stringify({args:process.argv.slice(2),input,env:Object.keys(process.env)}) + '\\n');",
+    "fs.appendFileSync(log, JSON.stringify({args:process.argv.slice(2),input,env:Object.keys(process.env),proxies:proxyKeys.map(k => process.env[k])}) + '\\n');",
     "const turn = sequence[index] ?? sequence.at(-1);",
     recordTurn.toString(),
     "const receipts = recordTurn('review', input.message.content);",
@@ -162,6 +171,7 @@ function fakeHelium(t, sequence) {
     "    r.response = JSON.stringify({ receipts, ...JSON.parse(r.response) });",
     "    if (r.structured_output) r.structured_output.receipts = receipts;",
     "  }",
+    "  if (r) fs.appendFileSync(process.env.HOME + '/.gemini/antigravity-cli/brain/review/.system_generated/logs/transcript_full.jsonl', '\\n' + JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', step_index: 1, content: r.response }));",
     "  console.log(JSON.stringify(evt));",
     "}",
 
@@ -332,14 +342,18 @@ test('a file target is checked again after the review, even on an approval', asy
 test('Helium can veto delegated or shell effects but cannot override native checks', async (t) => {
   for (const name of ['run_command', 'call_mcp_tool', 'mcp_server_send', 'swarm', 'run_workflow', 'search_web', 'unrecognized']) {
     const { ctx, calls } = session(t, (_, n) => n === 1 ? approval : { ...approval, outcome: 'deny' });
-    const action = { ...event, toolCall: { ...event.toolCall, name } };
+    const args = name === 'call_mcp_tool' ? {ServerName:'local', ToolName:'test', Arguments:{}}
+      : name === 'search_web' ? {query:'sample'} : event.toolCall.args;
+    const action = { ...event, toolCall: { ...event.toolCall, name, args } };
     assert.deepEqual(await nativeHook(action, ctx), { kind: 'pass' });
     assert.equal((await nativeHook(action, ctx)).kind, 'deny');
     assert.equal(calls(), 2);
   }
   const { ctx, calls } = session(t);
   for (const name of ['update_steps', 'ask_question']) {
-    assert.deepEqual(await nativeHook({ ...event, toolCall: { ...event.toolCall, name } }, ctx), { kind: 'pass' });
+    const args = name === 'ask_question' ? { questions: [{ question: 'Which?', options: ['one', 'two'], is_multi_select: false }] }
+      : { steps: [{ title: 'fixture', status: 'pending' }] };
+    assert.deepEqual(await nativeHook({ ...event, toolCall: { ...event.toolCall, name, args } }, ctx), { kind: 'pass' });
   }
   assert.equal(calls(), 0);
 });
@@ -409,7 +423,7 @@ test('build is repeatable, protects modified outputs, and cannot publish a parti
   }
   assert.deepEqual(fs.readdirSync(path.join(copy, 'lib')).sort(), [
     'approval-cache.mjs', 'command-safety.mjs', 'context.mjs', 'exemptions.mjs', 'history.mjs', 'investigation.mjs', 'lock.mjs', 'machines.mjs',
-    'network.mjs', 'notify.mjs', 'paths.mjs', 'privacy.mjs', 'review.mjs', 'reviewer.mjs', 'sandbox.mjs', 'telemetry.mjs', 'transport.mjs',
+    'network.mjs', 'notify.mjs', 'paths.mjs', 'privacy.mjs', 'review.mjs', 'reviewer.mjs', 'sandbox.mjs', 'telemetry.mjs', 'tool-call.mjs', 'tool-fields.mjs', 'transport.mjs',
   ]);
   const local = path.join(copy, 'local.txt');
   fs.writeFileSync(local, 'mine');
@@ -656,10 +670,7 @@ test('reviewer rejects HOME ancestors but allows a fixed system installation out
   }
   fs.unlinkSync(entry);
   const system = process.platform === 'darwin' ? '/opt/homebrew/bin/agy' : '/usr/local/bin/agy';
-  const exists = fs.existsSync;
-  t.mock.method(fs, 'existsSync', file => file === system || exists(file));
-  const native = fs.realpathSync.native;
-  t.mock.method(fs.realpathSync, 'native', file => file === system ? file : native(file));
+  modelSystemInstall(t, system);
   assert.doesNotThrow(() => heliumReviewer(home, payload));
 });
 
@@ -856,14 +867,21 @@ function multipartCLI(scenarios) {
   const index = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').length : 0;
   const mode = scenarios[index] ?? scenarios.at(-1);
   const messages = fs.readFileSync(0, 'utf8').trim().split('\n').map(s => JSON.parse(s).message.content);
-  if (messages.length !== 2) throw Error('expected two turns');
+  if (mode === 'root-view' || mode === 'lost-root') fs.writeFileSync(home + '/terms', process.env.AUTOAGY_SEARCH_TERMS);
+  else if (messages.length !== 2) throw Error('expected two turns');
   const timeout = parseInt(process.argv[process.argv.indexOf('--print-timeout') + 1], 10);
   fs.appendFileSync(log, timeout + '\n');
   const id = 'trial-' + index;
   const send = obj => console.log(JSON.stringify(obj));
-  const result = (status, tokens, response, session = id) => send({ event: 'result', result: {
-    conversation_id: session, status, usage: { total_tokens: tokens }, response,
-  } });
+  let indexInLog = 1;
+  const result = (status, tokens, response, session = id, structured_output) => {
+    if (status === 'SUCCESS') {
+      fs.appendFileSync(dir + '/transcript_full.jsonl', JSON.stringify({ type: 'PLANNER_RESPONSE', source: 'MODEL',
+        status: 'DONE', step_index: indexInLog, content: response }) + '\n');
+      indexInLog += 2;
+    }
+    send({ event: 'result', result: { conversation_id: session, status, usage: { total_tokens: tokens }, response, structured_output } });
+  };
   if (mode.startsWith('early-')) {
     result(mode.slice(6), 3, '', null);
     process.exitCode = 3;
@@ -871,11 +889,10 @@ function multipartCLI(scenarios) {
   }
   send({ event: 'init', conversation_id: id, init: { agent: 'autoagy-guardian', model: 'gemini-helium-low',
     tools: [], permission_mode: 'request-review' } });
-  const receipts = [];
   const dir = home + '/.gemini/antigravity-cli/brain/' + id + '/.system_generated/logs';
   fs.mkdirSync(dir, { recursive: true });
   for (const [i, part] of messages.entries()) {
-    if (i && mode === 'lost') return;
+    if (i && (mode === 'lost' || mode === 'lost-root')) return;
     if (i && mode === 'bad-stream') return console.log('{"event":');
     if (i && mode === 'timeout') return setTimeout(() => {}, 5000);
     if (i && mode === 'between') {
@@ -891,10 +908,11 @@ function multipartCLI(scenarios) {
         step_type, usage: { total_tokens: 999 } } });
     }
     const pair = [...part.matchAll(/^(?:BEGIN|END) ([a-f0-9]+)$/gm)].map(m => m[1]);
-    receipts.push(...pair);
-    if (!i) {
+    const receipts = pair;
+    if (i < messages.length - 1) {
       const wrongFirst = mode === 'wrong-first' || mode.startsWith('wrong-first-');
-      result('SUCCESS', 5, JSON.stringify({ receipts: wrongFirst ? [] : pair }));
+      result('SUCCESS', 5, mode === 'plain-ack' ? 'Ready for packet 2/2 (FINAL).' :
+        JSON.stringify({ receipts: wrongFirst ? [] : pair }));
       continue;
     }
     if (mode === 'exit' || /^[A-Z]+$/.test(mode)) process.exitCode = 3;
@@ -902,8 +920,7 @@ function multipartCLI(scenarios) {
     const answer = mode === 'score' ? { p_deny: 1 } : { outcome: 'allow' };
     if (mode !== 'missing') answer.receipts = mode === 'wrong' ? ['fake'] : receipts;
     if (mode === 'wrong-first-conflict') {
-      send({ event: 'result', result: { conversation_id: id, status, usage: { total_tokens: 7 },
-        response: JSON.stringify(answer), structured_output: { receipts, outcome: 'deny' } } });
+      result(status, 7, JSON.stringify(answer), id, { receipts, outcome: 'deny' });
       continue;
     }
     if (mode === 'wrong-first-dup-receipt') {
@@ -994,7 +1011,7 @@ test('final empty object {} is treated as parse error, never a pure receipt fail
   assert.notEqual(r.failureStage, 'transport:receipt');
 });
 
-for (const mode of ['wrong', 'missing', 'wrong-first']) {
+for (const mode of ['wrong', 'missing', 'wrong-first', 'plain-ack']) {
   test('multipart CLI retries receipt mismatch up to 3 attempts without policy strikes: ' + mode, async t => {
     const recovered = await exercisePackets(t, [mode, 'ok']);
     assert.equal(recovered.status, 'approved');
@@ -1034,6 +1051,8 @@ test('reviewer accepts transient AGY error_message and verified gaps, rejects fo
       } else if (mode === 'forged-gap') {
         rows.push({ type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', step_index: 1, tool_calls: [{ name: 'run_command' }] });
       }
+      rows.push({ type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', step_index: 2,
+        content: JSON.stringify({ receipts, outcome: 'allow' }) });
       fs.writeFileSync(dir + '/transcript_full.jsonl', rows.map(r => JSON.stringify(r)).join('\\n') + '\\n');
       const send = ev => console.log(JSON.stringify(ev));
       send({ event: 'init', conversation_id: id, init: { agent: 'autoagy-guardian', model: 'gemini-helium-low', tools: [], permission_mode: 'request-review' } });
@@ -1090,3 +1109,354 @@ test('final reviewer output contract requires receipts for scored and ordinary d
     assert.ok(!text.includes('Include no other'));
   }
 });
+
+test('large file edits stay intact, malformed edits and oversized actions are diagnosed locally', async t => {
+  const body = '文件🌿'.repeat(32000);
+  const { ctx, calls, records } = session(t, request => {
+    const plan = prepareReview(reviewInput(request));
+    const chunks = plan.input.trimEnd().split('\n').map(line => JSON.parse(line).message.content);
+    assert.ok(chunks.length > 1);
+    const raw = chunks.map(part => part.slice(part.indexOf('\nDATA\n') + 6, part.lastIndexOf('\nEND '))).join('');
+    const args = JSON.parse(raw.split('\n').at(-1)).toolCall.args;
+    assert.equal(args.Content ?? args.Edits[0].Replacement, body);
+    return approval;
+  });
+  const action = (name, args) => nativeHook({ ...event, cwd: ctx.home, workspacePaths: [ctx.home],
+    toolCall: { id: 'file', name, args: { Path: 'new', ...args } } }, ctx);
+  assert.equal((await action('write_file', { Content: body })).kind, 'pass');
+  const Edits = [{ Target: 'x', Replacement: body }];
+  assert.equal((await action('edit_file', { Edits })).kind, 'pass');
+  assert.equal((await action('edit_file', { Edits, OtherPath: 'hidden' })).kind, 'deny');
+  assert.equal(records().at(-1).review.failureStage, 'input');
+  assert.match((await action('write_file', { Content: 'x'.repeat(8 * 1024 * 1024) })).reason, /size or depth/);
+  assert.equal(records().at(-1).review.failureStage, 'input:budget');
+  assert.equal(calls(), 2);
+});
+
+test('only allowlisted diagnostics reach the decision log and certificate settings reach the CLI', async t => {
+  const keys = ['SSL_CERT_FILE', 'SSL_CERT_DIR'];
+  for (const key of keys) {
+    const old = process.env[key];
+    process.env[key] = '/fixture/' + key;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
+  const bad = stream(approval);
+  bad[2].step_update.step_type = 'untrusted_private_value';
+  const { payload, ctx, requests, records } = fakeHelium(t, [bad], keys);
+  assert.equal((await nativeHook(payload, ctx)).kind, 'deny');
+  assert.deepEqual(requests()[0].proxies, keys.map(k => process.env[k]));
+  const row = records().at(-1).review;
+  assert.equal(row.attempts, 1);
+  assert.equal(row.failureStage, 'transport:session');
+  assert.equal(row.diagnostic.packet, 1);
+  assert.deepEqual(row.diagnostic.steps.at(-1), [1, 'unknown', 'DONE']);
+  assert.doesNotMatch(JSON.stringify(row), /untrusted_private_value|SSL_CERT|fixture/);
+});
+
+test('a NUL in the matrix input reaches the CLI as JSON without joining search words', t => {
+  // Same synthetic input and MCP arguments as tool-matrix.test.mjs.
+  const text = '示例 🌿 "quoted"\n\\ \u0000 {}';
+  const args = { ServerName: 'fixture', ToolName: 'echo', Arguments: { text } };
+  const { home, payload, requests } = fakeHelium(t, [stream(approval)], ['AUTOAGY_SEARCH_TERMS']);
+  const call = { ...payload, lastUserInput: text, toolCall: { id: 'fixture', name: 'call_mcp_tool', args } };
+  assert.deepEqual(invokeHook(source, home, call), {});
+  const [request] = requests();
+  const evidence = JSON.parse(request.input.message.content.split('\nEND ')[0].split('\n').at(-1));
+  assert.equal(evidence.lastUserInput, text);
+  assert.deepEqual(evidence.toolCall, call.toolCall);
+  assert.ok(searchAllowed({ query: '示例 quoted' }, request.proxies[0]));
+  assert.ok(!searchAllowed({ query: 'fixture' }, request.proxies[0]));
+});
+
+test('NUL in search_web.query is rejected before starting a reviewer', t => {
+  const {home, payload, records} = fakeHelium(t, [stream(approval)]);
+  const out = invokeHook(source, home, { ...payload,
+    toolCall: { id: 'query', name: 'search_web', args: { query: 'alpha\0beta' } } });
+  assert.equal(out.decision, 'deny');
+  assert.equal(fs.existsSync(path.join(home, 'requests')), false);
+  assert.equal(records()[0].review.failureStage, 'input');
+});
+
+test('search env keeps redaction, separators and the original 8192 character window', t => {
+  for (const lastUserInput of ['left\0\0right token=hidden\0private', 'left right token=hidden']) {
+    const { home, payload, requests } = fakeHelium(t, [stream(approval)], ['AUTOAGY_SEARCH_TERMS']);
+    const args = { query: 'alpha beta' };
+    assert.deepEqual(invokeHook(source, home, { ...payload, lastUserInput,
+      toolCall: { id: 'query', name: 'search_web', args } }), {});
+    const terms = requests()[0].proxies[0];
+    assert.ok(searchAllowed({ query: 'alpha beta left right' }, terms));
+    for (const query of ['alphabeta', 'leftright', 'hidden', 'private', 'unrelated'])
+      assert.ok(!searchAllowed({ query }, terms), query);
+  }
+});
+
+const referenceFormat = 'lastUserInputRef points to the text of the same latest root user message in rootUserMessages. Message order and authorization boundaries are unchanged.\n';
+const packetCount = text => prepareReview(text).input.trimEnd().split('\n').length;
+
+function rootProjection(t, lastUserInput, { history = [], extra = {}, mode = 'root-view' } = {}) {
+  const home = temporaryHome(t);
+  const cwd = path.join(home, 'work');
+  const bin = path.join(home, '.local/bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(bin, 'agy'), '#!' + process.execPath + '\n(' + multipartCLI.toString() +
+    ')(' + JSON.stringify([mode]) + ');', { mode: 0o700 });
+  const call = { ...event, cwd, workspacePaths: [cwd], lastUserInput, ...extra };
+  const transcript = key => path.join(home, '.gemini/antigravity-cli/brain', key, '.system_generated/logs/transcript_full.jsonl');
+  if (history.length) {
+    call.transcriptPath = transcript(call.conversationId);
+    fs.mkdirSync(path.dirname(transcript(id)), { recursive: true });
+    fs.writeFileSync(transcript(id), history.map((text, step_index) => JSON.stringify({
+      type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index, content: '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>',
+    })).join('\n') + '\n');
+  }
+  const reply = invokeHook(source, home, call);
+  if (mode === 'lost-root') assert.equal(reply.decision, 'deny');
+  else assert.deepEqual(reply, {});
+  const rows = fs.readFileSync(transcript('trial-0'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const chunks = rows.filter(row => row.type === 'USER_INPUT').map(({ content }) =>
+    content.slice(content.indexOf('\nDATA\n') + 6, content.lastIndexOf('\nEND ')));
+  if (mode === 'lost-root') {
+    assert.equal(chunks.length, 1);
+    assert.ok(chunks[0].includes('"lastUserInputRef":'));
+    return;
+  }
+  const body = chunks.join('');
+  const data = JSON.parse(body.split('\n').at(-1));
+  const context = turnContext(path.join(home, '.gemini/autoagy'), call).context();
+  const original = reviewInput({ ...call, reviewContext: structuredClone(context) });
+  const offset = body.lastIndexOf('\n') + 1;
+  const header = original.slice(0, original.lastIndexOf('\n') + 1);
+  assert.ok(!header.includes('lastUserInputRef'));
+  if (Object.hasOwn(data, 'lastUserInputRef')) {
+    assert.ok(body.slice(0, offset) === header.replace('</review_policy>\n', referenceFormat + '</review_policy>\n'));
+    assert.ok(Buffer.byteLength(body) < Buffer.byteLength(original));
+    assert.ok(chunks.length <= packetCount(original));
+    const { lastUserInputRef, ...rest } = data;
+    assert.equal(lastUserInputRef, '#/rootUserMessages/' + (rest.rootUserMessages.length - 1) + '/text');
+    assert.ok(!Object.hasOwn(rest, 'lastUserInput'));
+    const restored = { lastUserInput: rest.rootUserMessages.at(-1).text, ...rest };
+    const expected = JSON.parse(original.split('\n').at(-1));
+    assert.deepEqual(restored, expected);
+    assert.deepEqual(Object.keys(restored), Object.keys(expected));
+  } else assert.ok(body === original);
+  return { data, home, chunks, original };
+}
+
+test('multipart root pending input of 1900000 bytes is carried once and restored exactly', t => {
+  const last = 'a'.repeat(1900000);
+  const { data, chunks, original } = rootProjection(t, last);
+  const count = packetCount(original);
+  t.diagnostic('original packets ' + count + ', transmitted packets ' + chunks.length);
+  assert.equal(count, 22);
+  assert.equal(chunks.length, 11);
+  assert.equal(data.lastUserInputRef, '#/rootUserMessages/0/text');
+  assert.deepEqual(data.rootUserMessages, [{ at: 'pending-0', text: last }]);
+});
+
+test('multipart root reference preserves distinct steps and withdrawal copies in order', t => {
+  const text = '撤回许可 🌿\0'.repeat(9000);
+  const history = ['grant', text, text];
+  const { data } = rootProjection(t, text, { history });
+  assert.equal(data.lastUserInputRef, '#/rootUserMessages/2/text');
+  assert.deepEqual(data.rootUserMessages, history.map((text, at) => ({ at, text })));
+  assert.deepEqual(data.withdrawals, data.rootUserMessages.slice(1));
+});
+
+test('multipart root reference leaves single packets, delegation and uncertain matches intact', t => {
+  const text = 'b'.repeat(200000);
+  const short = rootProjection(t, 'short');
+  assert.equal(short.chunks.length, 1);
+  assert.equal(short.data.lastUserInput, 'short');
+  const child = rootProjection(t, text, { history: [text], extra: { conversationId: 'child' } });
+  assert.ok(child.data.delegatingAgentInput === text);
+  assert.equal(child.data.lastUserInput, undefined);
+  for (const [last, options] of [
+    [text, { extra: { rootConversationId: undefined } }],
+    [' ' + text + '\n', { history: [text] }],
+    [text + ' token=one', { history: [text + ' token=two'] }],
+    [text + ' [REDACTED]', { history: [text + ' token=two'] }],
+  ]) {
+    const { data } = rootProjection(t, last, options);
+    assert.ok(!Object.hasOwn(data, 'lastUserInputRef'));
+    assert.ok(!JSON.stringify(data).includes('token='));
+  }
+});
+
+test('multipart root keeps short latest input after long history in its original format', t => {
+  const { data, chunks, original } = rootProjection(t, 'ok', { history: ['a'.repeat(210000), 'ok'] });
+  assert.equal(chunks.length, 2);
+  assert.equal(data.lastUserInput, 'ok');
+  assert.ok(chunks.join('') === original);
+});
+
+test('multipart root reference must save bytes including its explanation and never add a packet', t => {
+  const overhead = Buffer.byteLength(referenceFormat + JSON.stringify({ lastUserInputRef: '#/rootUserMessages/0/text' })) -
+    Buffer.byteLength(JSON.stringify({ lastUserInput: '' }));
+  function fixture(length, size, splitUtf8 = false) {
+    const home = temporaryHome(t);
+    const call = { ...event, cwd: home, workspacePaths: [home], lastUserInput: 'a'.repeat(length) };
+    const request = { ...call, reviewContext: turnContext(home, call).context(), retryReason: '' };
+    const base = reviewInput(structuredClone(request));
+    const header = base.slice(0, base.lastIndexOf('\n') + 1);
+    request.retryReason = 'x'.repeat((size ?? 360000 - Buffer.byteLength(header)) - Buffer.byteLength(base));
+    if (splitUtf8) {
+      // Shift a four-byte character across the first boundary only in the
+      // compact view. Two bytes of slack cost a packet despite a one-byte win.
+      const key = '"retryReason":"';
+      const start = Buffer.byteLength(base.slice(0, base.indexOf(key) + key.length));
+      const at = 180000 + length - overhead - start - 2;
+      request.retryReason = request.retryReason.slice(0, at) + '🌿' + request.retryReason.slice(at + 4);
+    }
+    const original = reviewInput(structuredClone(request));
+    const candidate = original.replace('</review_policy>\n', referenceFormat + '</review_policy>\n')
+      .replace(JSON.stringify({ lastUserInput: call.lastUserInput }).slice(1, -1),
+        '"lastUserInputRef":"#/rootUserMessages/0/text"');
+    return { original, candidate, actual: reviewInput(request) };
+  }
+  for (const length of [1, overhead - 1, overhead]) {
+    const { original, candidate, actual } = fixture(length, 180001);
+    assert.ok(Buffer.byteLength(candidate) >= Buffer.byteLength(original));
+    assert.ok(actual === original);
+  }
+  const edge = fixture(overhead + 1, 180001);
+  assert.equal(Buffer.byteLength(edge.candidate), 180000);
+  assert.ok(edge.actual === edge.candidate);
+  const length = overhead + Buffer.byteLength(referenceFormat) + 1;
+  const fits = fixture(length);
+  assert.equal(packetCount(fits.candidate), 2);
+  assert.ok(fits.actual === fits.candidate);
+  const crowded = fixture(length, undefined, true);
+  assert.equal(Buffer.byteLength(crowded.candidate + referenceFormat), Buffer.byteLength(crowded.original) - 1);
+  assert.equal(packetCount(crowded.original), 2);
+  assert.equal(packetCount(crowded.candidate), 3);
+  assert.ok(crowded.actual === crowded.original);
+});
+
+test('multipart root can become one packet after replacing a JSON-escaped duplicate', t => {
+  const last = '<🌿\0>'.repeat(5000);
+  const { data, chunks, original } = rootProjection(t, last);
+  assert.equal(packetCount(original), 2);
+  assert.equal(chunks.length, 1);
+  assert.equal(data.lastUserInputRef, '#/rootUserMessages/0/text');
+  assert.equal(data.rootUserMessages[0].text, last);
+});
+
+test('multipart root reference requires the original tail and respects the exact byte boundary', t => {
+  const home = temporaryHome(t);
+  const call = { ...event, cwd: home, workspacePaths: [home], lastUserInput: '授权 🌿'.repeat(50) };
+  const reviewContext = turnContext(home, call).context();
+  const request = { ...call, reviewContext, retryReason: '' };
+  const full = () => reviewInput(structuredClone(request));
+  request.retryReason = 'x'.repeat(180000 - Buffer.byteLength(full()));
+  assert.equal(Buffer.byteLength(full()), 180000);
+  assert.ok(reviewInput(request) === full());
+  request.retryReason += 'a';
+  const read = value => JSON.parse(reviewInput(value).split('\n').at(-1));
+  assert.equal(read(request).lastUserInputRef, '#/rootUserMessages/0/text');
+  assert.equal(read(structuredClone(request)).lastUserInput, call.lastUserInput);
+  assert.equal(read({ ...request, rootConversationId: 'other', conversationId: 'other' }).lastUserInput,
+    call.lastUserInput);
+  reviewContext.rootUserMessages[0] = { ...reviewContext.rootUserMessages[0] };
+  assert.equal(read(request).lastUserInput, call.lastUserInput);
+});
+
+test('multipart root reference cannot approve a missing final packet', t => {
+  rootProjection(t, 'x'.repeat(210000), { mode: 'lost-root' });
+});
+
+test('long NUL input survives multipart process stdin without extending search authorization', t => {
+  const prefix = event.toolCall.args.CommandLine + ' ';
+  const lastUserInput = 'left\0right '.padEnd(8191 - prefix.length, ' ') + '\0outside ' + '历史🌿'.repeat(80000);
+  const { home, data, chunks } = rootProjection(t, lastUserInput);
+  const terms = fs.readFileSync(path.join(home, 'terms'), 'utf8');
+  assert.equal(terms.length, 8192);
+  assert.ok(searchAllowed({ query: 'left right' }, terms));
+  assert.ok(!searchAllowed({ query: 'outside' }, terms));
+  assert.equal(chunks.length, 5);
+  assert.equal(data.lastUserInputRef, '#/rootUserMessages/0/text');
+  assert.ok(data.rootUserMessages.at(-1).text === lastUserInput);
+  assert.deepEqual(data.toolCall, event.toolCall);
+});
+
+test('zero usage backend ERROR and missing native investigation receipts have stable private diagnostics',async t=>{
+  for (const mode of ['zero','missing','native','configured']) {
+    const result=mode==='zero'?{status:'ERROR',usage:{total_tokens:0},error:'private_detail'}:{};
+    const events=stream(approval,{result});
+    if(mode!=='zero'){
+      const info={name:'read_file',parameters:{Path:'/private_detail'}};
+      const step=(index,type,state,fields={})=>({event:'step_update',step_update:{
+        conversation_id:'review',step_index:index,step_type:type,state,...fields}});
+      events.splice(3,0,step(2,'tool','ACTIVE',{tool_name:'read_file',tool_info:info}),
+        step(2,'tool','ERROR',{tool_name:'read_file',tool_info:{...info,error:{
+          message:mode==='configured'?'private_detail matches user-configured deny rule':mode==='native'?'Permission denied by policy: private_detail':'private_detail'}}}),
+        step(3,'agent_response','DONE'));
+    }
+    const {ctx,payload,records}=fakeHelium(t,[events]);
+    assert.equal((await nativeHook(payload,ctx)).kind,'deny');
+    const {review}=records()[0];
+    assert.equal(review.attempts,1);
+    assert.equal(review.diagnostic.cause,({zero:'zero_usage_error',configured:'configured_deny_without_receipt',native:'native_denial_no_receipt',missing:'missing_receipt'})[mode]);
+    assert.equal(review.failureStage,mode==='zero'?'error':'transport:investigation');
+    assert.doesNotMatch(JSON.stringify(review),/private_detail/);
+  }
+});
+
+// Only the synthetic installation exists in this model. No system files are touched.
+function modelSystemInstall(t, entry) {
+  const files = new Map([[entry, { file: true }]]);
+  const links = new Map();
+  t.mock.method(fs, 'existsSync', file => files.has(file) || links.has(file));
+  t.mock.method(fs, 'lstatSync', file => {
+    if (file.endsWith('/.local/bin/agy')) return undefined;
+    const item = files.get(file);
+    return { uid: 0, mode: 0o755, nlink: 1,
+      isDirectory: () => !links.has(file) && !item?.file,
+      isFile: () => Boolean(item?.file), isSymbolicLink: () => links.has(file), ...item };
+  });
+  t.mock.method(fs, 'readlinkSync', file => links.get(file));
+  t.mock.method(fs.realpathSync, 'native', file => {
+    for (let i = 0; i < 10; i++) {
+      const link = [...links.keys()].find(p => file === p || file.startsWith(p + '/'));
+      if (!link) return file;
+      file = path.resolve(path.dirname(link), links.get(link)) + file.slice(link.length);
+    }
+    throw Error('Link cycle');
+  });
+  return { files, links };
+}
+
+for (const base of ['/opt/homebrew', '/usr/local']) {
+  test('system reviewer checks every hop under ' + base, t => {
+    const saved = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    t.after(() => Object.defineProperty(process, 'platform', saved));
+    const entry = base + '/bin/agy';
+    const hop = base + '/opt/agy';
+    const cellar = base + '/Cellar/agy/1.0';
+    const binary = cellar + '/bin/agy';
+    const { files, links } = modelSystemInstall(t, entry);
+    files.delete(entry);
+    files.set(binary, { file: true, uid: process.getuid() });
+    links.set(entry, '../opt/agy/bin/agy');
+    links.set(hop, '../Cellar/agy/1.0');
+    const check = (root = '/work') => heliumReviewer('/users/demo', { ...event, workspacePaths: [root] });
+    assert.doesNotThrow(() => check());
+    for (const root of [base + '/bin', base + '/opt', cellar]) {
+      assert.throws(() => check(root), { code: 'UNSAFE_EXECUTABLE' });
+    }
+    for (const [name, patch] of [[base, { mode: 0o777 }], [cellar, { mode: 0o775 }],
+      [hop, { uid: -1 }], [entry, { uid: -1 }], [binary, { uid: -1 }], [binary, { mode: 0o777 }],
+      [binary, { nlink: 2 }], [binary, { file: false }], [binary, { mode: 0o644 }]]) {
+      const before = files.get(name);
+      files.set(name, { ...before, ...patch });
+      assert.throws(() => check(), { code: 'UNSAFE_EXECUTABLE' });
+      if (before) files.set(name, before);
+      else files.delete(name);
+    }
+    links.set(entry, '../Cellar/agy/1.0/bin/agy');
+    assert.doesNotThrow(() => check());
+    links.set(entry, '../bin/agy');
+    assert.throws(() => check(), { code: 'UNSAFE_EXECUTABLE' });
+  });
+}

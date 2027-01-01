@@ -44,8 +44,11 @@ export function safeRoot(root, home) {
   if (typeof root !== 'string' || !path.isAbsolute(root) || path.resolve(root) !== root) return false;
   const key = DARWIN ? root.toLowerCase() : root;
   if (BLOCKED_ROOTS.has(key) || isWithin(home, root) || privatePath(root) || /[\x00-\x1f]/.test(root)) return false;
-  try { return fs.realpathSync(root) === root && fs.statSync(root).isDirectory(); }
-  catch { return false; }
+  try {
+    // Use exactly the same spelling for the scan and the Seatbelt rules.
+    if (DARWIN && fs.realpathSync.native(root) !== root) return false;
+    return fs.realpathSync(root) === root && fs.statSync(root).isDirectory();
+  } catch { return false; }
 }
 
 const inaccessible = error => error.code === 'EACCES' || error.code === 'EPERM';

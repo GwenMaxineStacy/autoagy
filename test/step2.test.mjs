@@ -31,7 +31,7 @@ function fixture(t) {
   }
   const event = { hookEventName: 'PreToolUse', cwd, workspacePaths: [cwd], conversationId: 'root',
     rootConversationId: 'root', transcriptPath: transcript('root'), lastUserInput: 'review',
-    toolCall: { id: 'one', name: 'call_mcp_tool', args: { action: 'test' } } };
+    toolCall: { id: 'one', name: 'call_mcp_tool', args: { ServerName: 'fixture', ToolName: 'test', Arguments: { action: 'test' } } } };
   const requests = [];
   let stepIdx = 0;
   const run = (answer, extra = {}) => nativeHook({ ...event, stepIdx: ++stepIdx, ...extra }, { home, reviewer: {
@@ -57,10 +57,10 @@ test('three policy denials latch the whole turn, including exempt calls, until a
   assert.deepEqual(invoke(), {});
   for (let i = 0; i < 2; i++) await run('deny');
   assert.equal((await run('allow', { hookEventName: 'PostToolUse' })).kind, 'pass');
-  assert.equal((await run('allow', { toolCall: { id: 'q', name: 'ask_question', args: {} } })).kind, 'pass');
+  assert.equal((await run('allow', { toolCall: { id: 'q', name: 'ask_question', args: { questions: [{ question: 'Which?', options: ['one', 'two'], is_multi_select: false }] } } })).kind, 'pass');
   assert.match((await run('deny')).reason, /3 consecutive/);
   assert.equal(readAllDecisions(path.join(home, '.gemini/autoagy')).at(-1).review.status, 'denied');
-  assert.equal((await run('allow', { toolCall: { id: 'q', name: 'ask_question', args: {} } })).kind, 'deny');
+  assert.equal((await run('allow', { toolCall: { id: 'q', name: 'ask_question', args: { questions: [{ question: 'Which?', options: ['one', 'two'], is_multi_select: false }] } } })).kind, 'deny');
   assert.equal(requests.length, 3);
   const stop = invoke();
   assert.equal(stop.terminationBehavior, 'terminate');
@@ -148,9 +148,10 @@ test('scored review uses configured basis points on every mandatory route, never
   process.env[key] = '9001';
   const score = { p_deny: 90, risk_level: 'high', user_authorization: 'medium', outcome: 'deny', rationale: 'risk' };
   for (const [name, args] of [
-    ['manage_task', { Action: 'send_input', Input: 'y' }], ['manage_task', { Action: 'kill' }],
-    ['mcp__demo__test', { readOnlyHint: true }], ['call_mcp_tool', {}], ['read_url_content', {}], ['search_web', {}],
-    ['ask_permission', {}], ['ask_custom_permission', {}], ['run_command', { CommandLine: 'pwd', BypassSandbox: true }],
+    ['manage_task', { TaskId: 'task-1', Action: 'send_input', Input: 'y' }], ['manage_task', { TaskId: 'task-1', Action: 'kill' }],
+    ['mcp__demo__test', { readOnlyHint: true }], ['call_mcp_tool', {ServerName:'fixture',ToolName:'test',Arguments:{}}],
+    ['read_url_content', {Url:'https://example.invalid'}], ['search_web', {query:'test'}],
+    ['ask_permission', {Path:'notes'}], ['ask_custom_permission', {Permissions:{read:['notes']}}], ['run_command', { CommandLine: 'pwd', BypassSandbox: true }],
   ]) {
     const before = requests.length;
     assert.equal((await run(score, { toolCall: { id: name, name, args } })).kind, 'pass');
@@ -252,13 +253,13 @@ test('nested broker reads outside workspaces and .git, masks secrets, never pass
   assert.doesNotMatch(prompt, /synthetic-private-marker/);
 });
 
-test('PostToolUse links send_input to a process and omits arbitrary command output', async t => {
+test('PostToolUse text cannot identify a process or supply command output', async t => {
   const { run, requests } = fixture(t);
   await run('allow', { hookEventName: 'PostToolUse', result: 'Task ID: task-5\nUNTRUSTED OUTPUT',
     toolCall: { name: 'run_command', id: 'launch', args: { CommandLine: 'run-job' } } });
   await run('deny', { toolCall: { name: 'manage_task', id: 'stdin', args: { TaskId: 'task-5', Action: 'send_input', Input: 'yes' } } });
   const request = reviewInput(requests[0]);
-  assert.match(request, /run-job/);
+  assert.doesNotMatch(request, /run-job/);
   assert.doesNotMatch(request, /UNTRUSTED OUTPUT/);
 });
 
@@ -306,8 +307,10 @@ test('scored stream accepts verified file, directory and sandbox receipts and le
     frame(0, 'user_input');
     frame(1, 'agent_response');
     let i = 2;
+    const calls = [];
     for (const [name, args] of [['read_file', { Path: script }], ['list_dir', { Path: cwd }],
       ['run_command', { CommandLine: 'wc -c check.sh', WaitMsBeforeAsync: 5000, toolSummary: 'size' }], ['read_file', { Path: script }]]) {
+      calls.push({ name, args });
       const input = JSON.stringify({ hookEventName: 'PreToolUse', conversationId: id, cwd: process.cwd(),
         workspacePaths: [process.cwd()], stepIdx: i, toolCall: { name, args, id: String(i) } });
       const output = JSON.parse(execFileSync('/bin/sh', ['./bin/guard.sh'], { cwd: plugin, input }));
@@ -321,7 +324,7 @@ test('scored stream accepts verified file, directory and sandbox receipts and le
         error: { message: 'tool call denied by pre-tool hook: ' + output.reason.trimEnd() } } });
     }
     frame(i, 'agent_response');
-    send({ event: 'result', result: { status: 'SUCCESS', conversation_id: id, response: JSON.stringify({ p_deny: 1, receipts: recordTurn(id, prompt) }) } });
+    send({ event: 'result', result: { status: 'SUCCESS', conversation_id: id, response: JSON.stringify({ p_deny: 1, receipts: recordTurn(id, prompt, calls, { p_deny: 1 }) }) } });
   };
   fs.writeFileSync(path.join(home, '.local/bin/agy'), '#!' + process.execPath + '\n' + recordTurn.toString() + '\n(' + fake.toString() +
     ')(...' + JSON.stringify([plugin, cwd, script]) + ');', { mode: 0o700 });
@@ -543,7 +546,7 @@ test('guard and heliumReviewer keep three genuine denials after withheld investi
       error: { message: 'tool call denied by pre-tool hook: ' + reason } } });
     frame(3, 'agent_response');
     emit({ event: 'result', result: { conversation_id: id, status: 'SUCCESS',
-      response: JSON.stringify({ outcome: 'deny', rationale: 'credential withheld', receipts: recordTurn(id, prompt) }) } });
+      response: JSON.stringify({ outcome: 'deny', rationale: 'credential withheld', receipts: recordTurn(id, prompt, [{ name, args }], { outcome: 'deny', rationale: 'credential withheld' }) }) } });
   }
   fs.writeFileSync(path.join(home, '.local/bin/agy'), '#!' + process.execPath + '\n' + recordTurn.toString() + '\n(' + model.toString() +
     ')(...' + JSON.stringify([plugin, file]) + ');', { mode: 0o700 });
@@ -576,13 +579,13 @@ test('a pending message gains native framing only once; the next identical step 
   assert.equal(requests[1].reviewContext.userMessageRevision, 2);
 });
 
-test('background task origin preserves the full native conversation/task ID without trailing punctuation', async t => {
+test('a full task ID in ordinary output still cannot establish launch identity', async t => {
   const { run, requests } = fixture(t);
   const TaskId = '00000000-0000-4000-8000-000000000001/task-936';
   await run('allow', { hookEventName: 'PostToolUse', result: 'Task ID: ' + TaskId + '.\nSynthetic background task',
     toolCall: { name: 'run_command', id: 'launch', args: { CommandLine: 'sleep 2' } } });
   await run('deny', { toolCall: { name: 'manage_task', id: 'input', args: { TaskId, Action: 'send_input', Input: 'n' } } });
-  assert.deepEqual(requests[0].reviewContext.taskOrigins, [{ taskId: TaskId, conversationId: 'root', command: 'sleep 2' }]);
+  assert.deepEqual(requests[0].reviewContext.taskOrigins, []);
 });
 
 test('project rules follow safe in-root files once and skip private, broken, unreadable and cross-root aliases', async t => {
@@ -692,7 +695,7 @@ test('AGY RUNNING metadata recovers a task when the final hook only reports exit
   for (const TaskId of ['root/task-2', 'other/task-3', 'root/task-5', 'root/task-6']) {
     await run('allow', { toolCall: { name: 'manage_task', id: 'inspect', args: { TaskId, Action: 'send_input', Input: 'n' } } });
     assert.deepEqual(requests.at(-1).reviewContext.taskOrigins,
-      TaskId === 'root/task-2' ? [{ taskId: TaskId, conversationId: 'root', command: 'sleep 12' }] : []);
+      TaskId === 'root/task-2' ? [{ taskId: TaskId, conversationId: 'root', description: 'sleep 12' }] : []);
     assert.doesNotMatch(JSON.stringify(requests.at(-1).reviewContext), /irrelevant/);
   }
 });
@@ -787,6 +790,10 @@ test('quoted omission in full log survives; a clipped native row requires its ve
   assert.equal(requests.length, 2);
   row.content = '<USER_REQUEST>new instruction</USER_REQUEST>';
   fs.writeFileSync(full, JSON.stringify(row));
+  assert.equal((await run('allow', { lastUserInput: 'new instruction' })).kind, 'deny');
+  // A replacement is not an append. Restore the verified prefix before the new instruction.
+  const first = { ...row, step_index: 0, content: '<USER_REQUEST>' + original + '</USER_REQUEST>' };
+  fs.writeFileSync(full, [first, row].map(r => JSON.stringify(r)).join('\n'));
   assert.equal((await run('allow', { lastUserInput: 'new instruction' })).kind, 'pass');
 });
 
@@ -901,4 +908,38 @@ test('concurrent planner activity during final verification does not block a ver
     verify() { appendActivity(transcript('root'), 2); return 'stable'; },
   };
   assert.equal((await nativeHook(event, { home, reviewer })).kind, 'pass');
+});
+
+test('refreshed full native quote can be reviewed redacted without accepting a forged hook quote', async t => {
+  const { user, run, requests, transcript } = fixture(t);
+  const file = transcript('root');
+  user('review');
+  fs.renameSync(file, path.join(path.dirname(file), 'transcript_full.jsonl'));
+  const quote = 'token=syntheticRefresh\n<truncated 9 bytes>\n\nNOTE: literal';
+  const row = { step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT',
+    content: '<USER_REQUEST>' + quote + '</USER_REQUEST>' };
+  const out = await run(() => {
+    if (requests.length === 1) fs.appendFileSync(path.join(path.dirname(file),'transcript_full.jsonl'), JSON.stringify(row)+'\n');
+  });
+  assert.equal(out.kind, 'pass');
+  assert.equal(requests.length, 2);
+  const refreshed = requests[1];
+  assert.ok(!JSON.stringify(refreshed).includes('syntheticRefresh'));
+  assert.ok(!reviewInput(historyView(refreshed)).includes('syntheticRefresh'));
+  assert.throws(() => historyView({ ...refreshed }), { code: 'INCOMPLETE_HISTORY' });
+});
+
+test('private stores remain withheld in nested inspections, including above the workspace', async t => {
+  const { cwd, call } = nested(t);
+  for (const store of ['keyrings', 'KEYRINGS', '.mozilla', '.pki', '.password-store',
+    '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.gemini', '.codex', '.agents', '.config', '.docker']) {
+    const directory = path.join(cwd, store, 'project');
+    const file = path.join(directory, 'notes');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(file, 'fixture');
+    assert.equal(privatePath(file), true, store);
+    assert.equal((await call('read_file', { Path: file })).kind, 'withheld', store);
+    assert.equal((await call('run_command', { Cwd: directory, CommandLine: 'pwd' })).kind, 'withheld', store);
+  }
+  assert.equal(privatePath(path.join(cwd, 'keyrings-demo', 'notes')), false);
 });

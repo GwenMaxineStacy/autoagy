@@ -4,12 +4,12 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 
 const ownerName = /^([1-9]\d{0,9})-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+// /usr/bin/python3 may be a developer tools installation stub.
 const DARWIN_PY = [
   '/Library/Developer/CommandLineTools/usr/bin/python3',
   '/Applications/Xcode.app/Contents/Developer/usr/bin/python3',
   '/opt/homebrew/bin/python3',
   '/usr/local/bin/python3',
-  '/usr/bin/python3',
 ];
 // proc_pidinfo(pid, PROC_PIDTBSDINFO=3, 0, buf, 136): pbi_start_tvsec/usec at offset 120.
 const DARWIN_START_SCRIPT = [
@@ -21,6 +21,7 @@ const DARWIN_START_SCRIPT = [
   'b=ctypes.create_string_buffer(136)',
   'if fn(int(sys.argv[1]),3,0,b,136)!=136: sys.exit(1)',
   's,u=struct.unpack_from("<QQ",b,120)',
+  'if not s or u>=1000000: sys.exit(1)',
   'print(s*1000000+u)',
 ].join('\n');
 
@@ -35,18 +36,26 @@ function darwinStartUs(pid) {
     }) ?? null;
   }
   if (darwinPython) {
-    const out = execFileSync(darwinPython, ['-I', '-S', '-c', DARWIN_START_SCRIPT, String(pid)], {
-      env: {}, timeout: 1000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    if (!/^\d+$/.test(out)) throw Error('Missing process identity');
-    return out;
+    try {
+      const out = execFileSync(darwinPython, ['-I', '-S', '-c', DARWIN_START_SCRIPT, String(pid)], {
+        env: {}, timeout: 1000, killSignal: 'SIGKILL', encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (/^[1-9]\d{15}$/.test(out) && Number.isSafeInteger(Number(out))) return out;
+    } catch { /* A runnable interpreter may still lack proc_pidinfo. */ }
+    darwinPython = null;
   }
   const out = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
-    env: { LC_ALL: 'C', TZ: 'UTC' }, timeout: 1000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    env: { LC_ALL: 'C', TZ: 'UTC' }, timeout: 1000, killSignal: 'SIGKILL',
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
   }).trim();
-  const ms = out ? Date.parse(out + ' UTC') : NaN;
-  if (!Number.isFinite(ms) || ms <= 0) throw Error('Missing process identity');
-  return String(Math.trunc(ms) * 1000);
+  // Date.parse alone accepts partial dates and normalizes impossible days.
+  const fields = /^([A-Za-z]{3}) ([A-Za-z]{3}) +(\d{1,2}) (\d\d:\d\d:\d\d) (\d{4})$/.exec(out);
+  if (!fields) throw Error('Missing process identity');
+  const [, day, month, date, time, year] = fields;
+  const utc = day + ', ' + date.padStart(2, '0') + ' ' + month + ' ' + year + ' ' + time + ' GMT';
+  const ms = Date.parse(utc);
+  if (!(ms > 0) || new Date(ms).toUTCString() !== utc) throw Error('Missing process identity');
+  return String(ms * 1000);
 }
 
 // Linux /proc stat field 22 (ticks since boot), or macOS proc_pidinfo start time (epoch us).
@@ -72,7 +81,15 @@ function ownerGone(pid, marker) {
   if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid() || st.size > 32) return false;
   const recorded = fs.readFileSync(marker, 'utf8');
   const ticks = startTicks(pid);
-  if (recorded) return /^\d+$/.test(recorded) && recorded !== ticks;
+  if (recorded) {
+    if (!/^\d+$/.test(recorded)) return false;
+    // ps and legacy ps markers only resolve whole seconds. Never evict a
+    // live owner on a difference that the less precise clock cannot see.
+    if (process.platform === 'darwin' && (recorded.endsWith('000000') || ticks.endsWith('000000'))) {
+      return BigInt(ticks) / 1000000n > BigInt(recorded) / 1000000n;
+    }
+    return recorded !== ticks;
+  }
   // Old empty markers have no process identity. Never evict on age alone.
   if (st.birthtimeMs <= 0 || Date.now() - st.birthtimeMs <= 120000) return false;
   if (process.platform === 'darwin') {

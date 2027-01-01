@@ -2,7 +2,9 @@
 import path from 'node:path';
 const CASE_INSENSITIVE = process.platform === 'win32' || process.platform === 'darwin';
 function comparable(p) {
-  const normalized = path.normalize(p).replace(/[\\/]+$/, '') || path.sep;
+  // A backslash is a literal filename character on POSIX.
+  let normalized = path.normalize(p);
+  if (normalized.endsWith(path.sep) && normalized !== path.parse(normalized).root) normalized = normalized.slice(0, -1);
   return CASE_INSENSITIVE ? normalized.toLowerCase() : normalized;
 }
 
@@ -13,5 +15,5 @@ export function isWithin(child, parent) {
   const p = comparable(parent);
   if (c === p) return true;
   const rel = path.relative(p, c);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }

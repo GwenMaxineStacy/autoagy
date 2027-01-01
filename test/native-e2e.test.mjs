@@ -108,7 +108,22 @@ test('packaged guard: synthetic grep_search on real Git metadata, without a revi
   fs.writeFileSync(path.join(work, '.gitignore'), 'build/\n');
   fs.writeFileSync(path.join(work, 'notes.txt'), 'Pear 421\n');
   const cwd = fileURLToPath(new URL('../plugin/', import.meta.url));
-  const packageRoot = fs.existsSync(path.join(cwd, '../dist/autoagy/plugin.json')) ? path.join(cwd, '../dist/autoagy') : cwd;
+  // Build the current checkout in a private directory. Never consume or
+  // overwrite a possibly unrelated dist/ left in the developer's tree.
+  const build = path.join(home, 'build');
+  fs.cpSync(cwd, path.join(build, 'plugin'), { recursive: true });
+  fs.mkdirSync(path.join(build, 'scripts'));
+  for (const file of ['scripts/install.mjs', 'package.json'])
+    fs.copyFileSync(path.join(cwd, '..', file), path.join(build, file));
+  const packageRoot = execFileSync(process.execPath, ['scripts/install.mjs', '--build'],
+    { cwd: build, encoding: 'utf8' }).trim();
+  assert.equal(packageRoot, path.join(build, 'dist', 'autoagy'));
+  for (const file of fs.readdirSync(cwd, { recursive: true })) {
+    const from = path.join(cwd, file);
+    if (fs.statSync(from).isFile())
+      assert.deepEqual(fs.readFileSync(path.join(packageRoot, file)), fs.readFileSync(from), file);
+  }
+  assert.ok(packageRoot.startsWith(home + path.sep), 'must test an isolated current build');
   const input = JSON.stringify({ hookEventName: 'PreToolUse', cwd: work, workspacePaths: [work], stepIdx: 2,
     conversationId: 'probe', rootConversationId: 'probe',
     toolCall: { id: 's', name: 'grep_search', args: { SearchPath: work, Query: 'Pear' } } });

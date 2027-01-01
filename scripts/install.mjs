@@ -14,7 +14,7 @@ if (manifest.version !== JSON.parse(fs.readFileSync(path.join(root, 'package.jso
 const files = [
   'plugin.json', 'hooks.json', 'agents/autoagy-guardian.md', 'LICENSE', 'LICENSES/Apache-2.0.txt', 'NOTICE',
   'bin/guard.sh', 'bin/hook.mjs', 'bin/cli.mjs', 'prompts/policy.md', 'prompts/policy_template.md',
-  'lib/context.mjs', 'lib/lock.mjs', 'lib/privacy.mjs', 'lib/network.mjs', 'lib/notify.mjs', 'lib/sandbox.mjs',
+  'lib/tool-call.mjs', 'lib/tool-fields.mjs', 'lib/context.mjs', 'lib/lock.mjs', 'lib/privacy.mjs', 'lib/network.mjs', 'lib/notify.mjs', 'lib/sandbox.mjs',
   'lib/review.mjs', 'lib/reviewer.mjs', 'lib/history.mjs', 'lib/transport.mjs', 'lib/telemetry.mjs', 'lib/investigation.mjs', 'lib/machines.mjs',
   'lib/exemptions.mjs', 'lib/approval-cache.mjs', 'lib/command-safety.mjs', 'lib/paths.mjs',
 ];

@@ -63,21 +63,23 @@ export const session = machine('start', {
   start: { init: 'waiting' },
   waiting: { user_input: 'prompted' },
   prompted: { agent_response: 'answering', checkpoint: 'prompted', error_message: 'prompted' },
-  answering: { agent_response: 'answering', checkpoint: 'answering', error_message: 'prompted', tool: 'investigating', result: 'complete' },
+  recovering: { agent_response: 'answering', checkpoint: 'recovering', error_message: 'recovering', tool: 'investigating' },
+  answering: { agent_response: 'answering', checkpoint: 'answering', error_message: 'recovering', tool: 'investigating', result: 'complete' },
   investigating: { tool: 'investigating', agent_response: 'answering', checkpoint: 'investigating', error_message: 'investigating' },
   complete: {},
 }, ['complete']);
 
 // Stream updates for one non-tool step. AGY can emit DONE without ACTIVE.
 export const frame = machine('new', {
-  new: { ACTIVE: 'streaming', DONE: 'finished' },
-  streaming: { ACTIVE: 'streaming', DONE: 'finished' },
-  finished: {},
-}, ['finished']);
+  new: { PENDING: 'pending', ACTIVE: 'streaming', DONE: 'finished', ERROR: 'failed' },
+  pending: { PENDING: 'pending', ACTIVE: 'streaming', DONE: 'finished', ERROR: 'failed' },
+  streaming: { ACTIVE: 'streaming', DONE: 'finished', ERROR: 'failed' },
+  finished: {}, failed: {},
+}, ['finished', 'failed']);
 
 export const readStep = machine('requested', {
-  requested: { ACTIVE: 'reading' },
-  reading: { ERROR: 'reported', DONE: 'searched' },
+  requested: { PENDING: 'requested', ACTIVE: 'reading', ERROR: 'reported', DONE: 'searched' },
+  reading: { ACTIVE: 'reading', ERROR: 'reported', DONE: 'searched' },
   reported: {}, searched: {},
 }, ['reported', 'searched']);
 
